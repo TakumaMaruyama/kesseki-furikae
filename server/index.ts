@@ -51,7 +51,7 @@ app.use((req, res, next) => {
     if (path.startsWith("/api")) {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
       const isTransport = path.startsWith("/api/transport") || path.startsWith("/api/admin/transport") || path.startsWith("/api/staff/transport");
-      if (process.env.NODE_ENV !== "production" && capturedJsonResponse && !isTransport) {
+      if (process.env.NODE_ENV !== "production" && capturedJsonResponse && !isTransport && !path.startsWith("/api/book-batch")) {
         logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
       }
 

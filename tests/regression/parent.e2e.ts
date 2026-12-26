@@ -477,3 +477,172 @@ test.describe("本日の状況の送迎連絡", () => {
     expect(await school.deliveries()).toEqual([]);
   });
 });
+
+test("きょうだい振替：5人の欠席直後に共通枠を選び、満席後に1人だけ変更して確定・取消", async ({ page, school }, info) => {
+  await page.goto(school.baseURL);
+  const names = ["あおい", "はる", "すみれ", "みどり", "ほのか"];
+  for (const [i, name] of names.entries()) {
+    if (i) await page.getByTestId("button-add-row").click();
+    await fillChild(page, school, i, name, "初級");
+  }
+  await page.getByTestId("button-submit-absence-batch").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "きょうだいまとめて振替" })).toBeVisible();
+  await school.pool.query("UPDATE class_slots SET is_closed=true WHERE id=$1", [school.ids.original]);
+  await dialog.getByRole("button", { name: "きょうだいまとめて振替" }).click();
+  await expect(page.getByText("選択中 5人／5人")).toBeVisible();
+  await expect(page.getByRole("button", { name: "きょうだいを追加" })).toBeDisabled();
+  await page.getByRole("button", { name: "外す" }).last().click();
+  await expect(page.getByText("選択中 4人／5人")).toBeVisible();
+  await page.getByRole("button", { name: "追加", exact: true }).click();
+  await page.getByRole("button", { name: /を全員に選ぶ/ }).click();
+  const submit = page.getByRole("button", { name: "5人分をまとめて予約する" });
+  await expect(submit).toBeEnabled();
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: info.outputPath("sibling-five-review.png"), fullPage: true, animations: "disabled" });
+  await school.pool.query("UPDATE class_slots SET capacity_limit=9 WHERE id=$1", [school.ids.later]);
+  await submit.click();
+  await expect(page.getByRole("alert")).toContainText("満席");
+  await expect(page.getByRole("alert")).toContainText("ほのか");
+  await expect(submit).toBeDisabled();
+  await expect(page.getByRole("button", { name: /を全員に選ぶ/ })).toHaveCount(0);
+  await expect(page.locator("select").first()).toBeEnabled();
+  await page.locator("select").last().selectOption(school.ids.available);
+  for (const name of names.slice(0, 4)) await expect(page.getByLabel(name)).toHaveValue(school.ids.later);
+  await expect(submit).toBeEnabled();
+  await page.screenshot({ path: info.outputPath("sibling-five-adjusted.png"), fullPage: true, animations: "disabled" });
+  // The server commits, but the browser loses the response.
+  await page.route("**/api/book-batch", async route => {
+    await route.fetch();
+    await route.abort("failed");
+  }, { times: 1 });
+  const recovery = page.waitForResponse(response => response.url().endsWith("/api/book-batch/result"));
+  await submit.click();
+  expect((await recovery).status()).toBe(200);
+  await expect(page.getByText("振替予約が成立しました")).toBeVisible();
+  await expect(page.getByRole("button", { name: "この子の振替をキャンセル" })).toHaveCount(5);
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: info.outputPath("sibling-five-confirmed.png"), fullPage: true, animations: "disabled" });
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "この子の振替をキャンセル" }).last().click();
+  await expect(page.getByText("キャンセル済み")).toBeVisible();
+  expect((await school.pool.query("SELECT count(*) FROM requests WHERE status='確定'")).rows[0].count).toBe("4");
+});
+
+for (const entry of ["再開リンク", "予約確認"]) test(`きょうだい振替：${entry}から別の日の欠席を追加し、共通枠なしで予約`, async ({ page, school }) => {
+  const first = await school.absence(CHILD_A);
+  const second = await school.absence(CHILD_B, { absentDateISO: school.dates.makeup, originalSlotId: school.ids.available });
+  await school.pool.query("UPDATE class_slots SET capacity_limit=capacity_current+1 WHERE id IN ($1,$2,$3)",
+    [school.ids.later, school.ids.available, school.ids.original]);
+  if (entry === "再開リンク") await page.goto(`${school.baseURL}/absence?token=${first.resumeToken}`);
+  else {
+    await page.goto(`${school.baseURL}/status`);
+    await page.getByTestId("input-confirm-code").fill(first.confirmCode);
+    await page.getByTestId("button-search").click();
+    await page.getByTestId(`button-book-${first.absenceId}`).click();
+  }
+  await page.getByRole("button", { name: "きょうだいを追加" }).click();
+  const code = page.getByLabel("きょうだいの確認コード");
+  const add = page.getByRole("button", { name: "きょうだいを追加" });
+  await code.fill(first.confirmCode);
+  await add.click();
+  await expect(page.getByRole("alert")).toContainText("選択中");
+  await code.fill("000000");
+  await add.click();
+  await expect(page.getByRole("alert")).toContainText("照合できません");
+  await expect(code).toHaveValue("000000");
+  await code.fill(second.confirmCode);
+  await add.click();
+  await expect(page.getByText("選択中 2人／5人")).toBeVisible();
+  await expect(page.getByText(/共通の日時がありません/)).toBeVisible();
+  await page.getByLabel(CHILD_A).selectOption(school.ids.later);
+  await page.getByLabel(CHILD_B).selectOption(school.ids.available);
+  await page.getByLabel(CHILD_A).selectOption("");
+  await page.getByLabel(CHILD_B).selectOption(school.ids.later);
+  await page.getByLabel(CHILD_A).selectOption(school.ids.available);
+  await page.getByRole("button", { name: "2人分をまとめて予約する" }).click();
+  await expect(page.getByText("振替予約が成立しました")).toBeVisible();
+  await noHorizontalOverflow(page);
+});
+
+test("きょうだい振替：1人に戻したとき追加した子の欠席だけをキャンセル", async ({ page, school }) => {
+  const first = await school.absence(CHILD_A);
+  const second = await school.absence(CHILD_B);
+  await page.goto(`${school.baseURL}/absence?token=${first.resumeToken}`);
+  await page.getByRole("button", { name: "きょうだいを追加" }).click();
+  await page.getByLabel("きょうだいの確認コード").fill(second.confirmCode);
+  await page.getByRole("button", { name: "きょうだいを追加" }).click();
+  await expect(page.getByText("選択中 2人／5人")).toBeVisible();
+  await page.getByRole("button", { name: "外す" }).first().click();
+  await page.getByRole("button", { name: "1人分の振替へ戻る" }).click();
+  await expect(page.getByTestId("text-absence-confirm-code")).toHaveText(second.confirmCode);
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByTestId("button-cancel-absence").click();
+  await expect(page.getByTestId("text-absence-confirm-code")).toHaveCount(0);
+  const rows = await school.pool.query("SELECT id,makeup_status FROM absences");
+  expect(rows.rows).toEqual(expect.arrayContaining([
+    { id: first.absenceId, makeup_status: "PENDING" },
+    { id: second.absenceId, makeup_status: "CANCELLED" },
+  ]));
+});
+
+test.describe("きょうだい振替：端末の時差と再開", () => {
+  // The fixture trusts one proxy. Give this household its own rate-limit bucket
+  // instead of sharing the worker's loopback address with the preceding tests.
+  test.use({ timezoneId: "UTC", extraHTTPHeaders: { "X-Forwarded-For": "192.0.2.10" } });
+  test("後日4人を追加する途中の制限で選択を保ち、同じ日付で再送できる", async ({ page, school }) => {
+    const children = [];
+    for (const name of ["あおい", "はる", "すみれ", "みどり", "ほのか"]) children.push(await school.absence(name));
+    await page.goto(`${school.baseURL}/absence?token=${children[0].resumeToken}`);
+    await page.getByRole("button", { name: "きょうだいを追加" }).click();
+    const code = page.getByLabel("きょうだいの確認コード");
+    const add = page.getByRole("button", { name: "きょうだいを追加" });
+    for (let i = 1; i < children.length; i++) {
+      await code.fill(children[i].confirmCode);
+      if (i === 4) {
+        await page.route("**/api/book-batch/add", route => route.fulfill({ status: 429, json: { error: "制限" } }), { times: 1 });
+        await add.click();
+        await expect(page.getByRole("alert")).toContainText("上限");
+        await expect(code).toHaveValue(children[i].confirmCode);
+        await expect(page.getByText("選択中 4人／5人")).toBeVisible();
+      }
+      await add.click();
+      await expect(page.getByText(`選択中 ${i + 1}人／5人`)).toBeVisible();
+    }
+    const [, month, day] = school.dates.later.split("-").map(Number);
+    const date = `${month}月${day}日`;
+    const common = page.getByRole("button", { name: /を全員に選ぶ/ });
+    await expect(common.first()).toBeVisible();
+    await selectStaffDate(page, school.dates.later);
+    await expect(common).toContainText(date);
+    await common.click();
+    await page.route("**/api/book-batch", route => route.abort("failed"), { times: 1 });
+    await page.getByRole("button", { name: "5人分をまとめて予約する" }).click();
+    await expect(page.getByRole("button", { name: "結果を再確認" })).toBeEnabled();
+    await page.getByRole("button", { name: "同じ内容で再送" }).click();
+    await expect(page.getByText("振替予約が成立しました")).toBeVisible();
+    await expect(page.getByText(new RegExp(`${date}.*10:00`))).toHaveCount(5);
+    await noHorizontalOverflow(page);
+  });
+});
+
+test("きょうだい振替：異なるクラスの10:00と10:00:00を同じ時刻として選ぶ", async ({ page, school }) => {
+  const first = await school.absence(CHILD_A);
+  const second = await school.absence(CHILD_B, { classBand: "中級", originalSlotId: school.ids.sibling });
+  for (const seconds of ["00", "01"]) {
+    await school.pool.query(`INSERT INTO class_slots(id,date,start_time,course_label,class_band,capacity_limit,capacity_current,lesson_start_date_time)
+      SELECT $1,date,$2,course_label,'中級',1,0,lesson_start_date_time FROM class_slots WHERE id=$3`,
+      ["mixed-" + seconds, "10:00:" + seconds, seconds === "00" ? school.ids.later : school.ids.available]);
+  }
+  await page.goto(`${school.baseURL}/absence?token=${first.resumeToken}`);
+  await page.getByRole("button", { name: "きょうだいを追加" }).click();
+  await page.getByLabel("きょうだいの確認コード").fill(second.confirmCode);
+  await page.getByRole("button", { name: "きょうだいを追加" }).click();
+  const common = page.getByRole("button", { name: /を全員に選ぶ/ });
+  await common.click();
+  await expect(page.getByLabel(CHILD_A)).toHaveValue(school.ids.later);
+  await expect(page.getByLabel(CHILD_B)).toHaveValue("mixed-00");
+  await page.getByRole("button", { name: "2人分をまとめて予約する" }).click();
+  await expect(page.getByText("振替予約が成立しました")).toBeVisible();
+  await noHorizontalOverflow(page);
+});

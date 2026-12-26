@@ -13,7 +13,7 @@ concurrency:
 jobs:
   regression:
     name: Synthetic regression
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
       # A legacy gitlink has no .gitmodules entry. Plain public Git checkout
