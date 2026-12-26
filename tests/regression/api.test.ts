@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { addJstDays, formatJstDate, getJstDayOfWeek, parseJstDate, parseJstDateTime } from "../../shared/jst";
+import { isOperatingDay } from "../../shared/operatingDays";
+import { buildCanonicalSlotId } from "../../shared/slotId";
 import { randomUUID } from "node:crypto";
 import { after, before, beforeEach, test } from "node:test";
 import { createSchoolFixture, CHILD_A, CHILD_B, PASSWORD, type SchoolFixture } from "./fixture";
@@ -591,4 +595,267 @@ test("a one-person booking with a second absence for the same child excludes the
   ], [200, 400]);
   await assertOccupiedSeats(school.ids.later, 1);
   assert.equal(await absenceState(batch.items[1].absenceId), "PENDING");
+});
+
+const weeklyUrl = "/api/admin/weekly-courses";
+async function weeklyAdmin() {
+  const admin = await school.api("/api/admin/login", { loginId: "admin", password: PASSWORD });
+  assert.equal(admin.status, 200);
+  const put = async (path: string, data: unknown) => {
+    const response = await fetch(school.baseURL + path, {
+      method: "PUT", headers: { "Content-Type": "application/json", Cookie: admin.cookie! },
+      body: JSON.stringify(data), signal: AbortSignal.timeout(10_000),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const post = (path: string, data: unknown) => school.api(path, data, admin.cookie);
+  const get = (path: string) => school.api(path, undefined, admin.cookie);
+  return { put, post, get };
+}
+
+function courseInput(date = school.dates.makeup, courseLabel = "合成定期", startTime = "16:00") {
+  return { date, startTime, courseLabel, autoExtend: true, classBands: ["初級"],
+    classBandCapacities: { 初級: { capacityLimit: 12, capacityCurrent: 8 } } };
+}
+
+async function insertLegacy(day: string, label: string, time: string, limit = 12, current = 8, closed = false) {
+  const id = buildCanonicalSlotId(day, time, "初級");
+  await school.pool.query(`INSERT INTO class_slots(id,date,start_time,course_label,class_band,capacity_limit,capacity_current,
+    lesson_start_date_time,is_closed,capacity_makeup_used,waitlist_count) VALUES ($1,$2,$3,$4,'初級',$5,$6,$7,$8,2,1)`,
+    [id, parseJstDate(day).toISOString(), time, label, limit, current, parseJstDateTime(day, time).toISOString(), closed]);
+  return id;
+}
+
+function shift(day: string, days: number) {
+  return formatJstDate(addJstDays(parseJstDate(day), days));
+}
+
+test("JST calendar has 24 open days every month, including leap years and the January Thursday exception", () => {
+  for (const year of [2028, 2030, 2032]) {
+    for (let month = 1; month <= 12; month++) {
+      const dates = Array.from({ length: new Date(Date.UTC(year, month, 0)).getUTCDate() }, (_, i) =>
+        new Date(Date.UTC(year, month - 1, i + 1)).toISOString().slice(0, 10));
+      assert.equal(dates.filter(isOperatingDay).length, 24);
+    }
+  }
+  for (const day of ["2028-02-29", "2030-01-01", "2030-01-03", "2030-01-31", "2030-12-29", "2030-12-31"]) {
+    assert.equal(isOperatingDay(day), false);
+  }
+  for (const day of ["2030-01-04", "2030-01-29", "2030-01-30"]) assert.equal(isOperatingDay(day), true);
+});
+
+test("weekly DDL, rollback and CLI preview are safe before activation, and refuse destructive rollback after it", async () => {
+  const migration = await readFile(new URL("../../db/local-migrations/20261226_weekly_courses.sql", import.meta.url), "utf8");
+  const rollback = await readFile(new URL("../../db/local-migrations/20261226_weekly_courses.rollback.sql", import.meta.url), "utf8");
+  const before = await slot(school.ids.original);
+  await school.pool.query(rollback);
+  assert.equal((await school.migrate("--preview")).ready, false);
+  await school.pool.query(migration);
+  await school.pool.query(migration);
+  assert.deepEqual(await slot(school.ids.original), before);
+  assert.equal((await school.migrate("--apply")).applied, true);
+  assert.equal((await school.migrate("--apply")).migrated, 0);
+  const connection = await school.pool.connect();
+  try {
+    await assert.rejects(connection.query(rollback), /already in use/);
+    await connection.query("ROLLBACK");
+  } finally { connection.release(); }
+  assert.deepEqual(await slot(school.ids.original), before);
+});
+
+test("migration previews the last remaining lesson, preserves gaps and ignores ad hoc and stopped lessons", async () => {
+  const day = school.dates.original;
+  const weekday = "日月火水木金土"[getJstDayOfWeek(parseJstDate(day))];
+  await school.pool.query("INSERT INTO courses(name,day_of_week,start_time,is_active) VALUES ('通常',$1,'16:00:00',true),('停止',$1,'17:00',false)", [weekday]);
+  const history = Array.from({ length: 12 }, (_, i) => shift(day, -(i + 6) * 7)).filter(isOperatingDay);
+  for (const date of history.slice(0, 4)) {
+    await insertLegacy(date, "通常", "16:00:00");
+    await insertLegacy(date, "停止", "17:00");
+  }
+  await insertLegacy(day, "通常", "16:00", 20, 2);
+  await insertLegacy(day, "停止", "17:00");
+  await insertLegacy(day, "臨時", "18:00");
+  await insertLegacy(shift(day, 7), "臨時", "18:00");
+  await school.pool.query("UPDATE class_slots SET created_at=created_at-interval '3 hours' WHERE course_label='臨時' AND date < $1", [parseJstDate(shift(day, 7)).toISOString()]);
+  const admin = await weeklyAdmin();
+  for (const path of [weeklyUrl, weeklyUrl + "/preview"]) assert.equal((await school.api(path)).status, 401);
+  assert.equal((await school.api(weeklyUrl + "/migrate", { apply: true })).status, 401);
+  const preview = (await admin.get(weeklyUrl + "/preview")).body;
+  assert.equal(preview.migrated, 1);
+  assert.equal(preview.groups.find((group: any) => group.courseLabel === "通常").capacityCurrent, 8);
+  assert.equal((await school.pool.query("SELECT count(*) FROM weekly_courses")).rows[0].count, "0");
+  const results = await Promise.all([0, 1].map(() => admin.post(weeklyUrl + "/migrate", { apply: true })));
+  assert.deepEqual(results.map(r => r.body.migrated).sort(), [0, 1]);
+  const rows = (await school.pool.query("SELECT * FROM class_slots WHERE course_label='通常' ORDER BY date")).rows;
+  assert.equal(rows.filter(row => row.id.slice(0, 10) < day).length, 4);
+  const added = rows.filter(row => row.id.slice(0, 10) > day);
+  assert.ok(added.length > 40);
+  assert.ok(added.every(row => row.capacity_limit === 12 && row.capacity_current === 8
+    && row.capacity_makeup_used === 0 && row.waitlist_count === 0 && isOperatingDay(row.id.slice(0, 10))));
+  assert.equal((await admin.get(weeklyUrl)).body.schedules.length, 1);
+  assert.equal((await admin.get(weeklyUrl + "/preview")).body.migrated, 0);
+});
+
+test("unresolved migration is visible and reruns only after corrections, leaving explicit finite registrations alone", async () => {
+  const admin = await weeklyAdmin();
+  const day = school.dates.original;
+  const second = [7, 14, 21].map(offset => shift(day, offset)).find(isOperatingDay)!;
+  await insertLegacy(day, "要確認", "15:00", 10, 5);
+  const secondId = await insertLegacy(second, "要確認", "15:00", 11, 6);
+  await admin.post("/api/admin/create-slot", { ...courseInput(day, "期間限定", "19:00"), autoExtend: false, isRecurring: true, recurringWeeks: 5 });
+  const result = await admin.post(weeklyUrl + "/migrate", { apply: true });
+  assert.equal(result.body.unresolved, 1);
+  assert.equal((await admin.get(weeklyUrl)).body.unresolved, 2);
+  await admin.put("/api/admin/update-slot", { id: secondId, capacityLimit: 10, capacityCurrent: 5 });
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.migrated, 1);
+  assert.deepEqual((await admin.get(weeklyUrl)).body.schedules.map((course: any) => course.courseLabel), ["要確認"]);
+});
+
+test("weekly continuation preserves individual edits, follows new defaults, catches up once and never resurrects a deletion", async () => {
+  const admin = await weeklyAdmin();
+  const input = courseInput();
+  const created = await admin.post("/api/admin/create-slot", input);
+  assert.equal(created.status, 200);
+  const [first, second] = created.body.slots;
+  const schedule = (await admin.get(weeklyUrl)).body.schedules[0];
+  assert.equal((await admin.put("/api/admin/update-slot", { id: first.id, capacityLimit: 15 })).status, 200);
+  assert.equal((await admin.put("/api/admin/update-slot", { id: second.id, capacityLimit: 14, capacityCurrent: 7, applyToFuture: true })).status, 200);
+  assert.equal((await school.pool.query("SELECT capacity_limit FROM class_slots WHERE id=$1", [first.id])).rows[0].capacity_limit, 15);
+  const last = created.body.slots.at(-1);
+  await admin.post("/api/admin/delete-slot", { id: last.id });
+  await school.setClock(parseJstDate(shift(input.date, 35)).toISOString());
+  await Promise.all([admin.get("/api/admin/slots"), admin.get("/api/admin/slots")]);
+  const fresh = (await school.pool.query("SELECT * FROM class_slots WHERE weekly_course_id=$1 AND date > $2", [schedule.id, parseJstDate(schedule.throughDate)])).rows;
+  assert.ok(fresh.length >= 4);
+  assert.ok(fresh.every(row => row.capacity_limit === 14 && row.capacity_current === 7));
+  assert.equal((await school.pool.query("SELECT count(*) FROM class_slots WHERE id=$1", [last.id])).rows[0].count, "0");
+  assert.equal((await admin.post("/api/admin/delete-slot", { id: fresh[0].id, applyToFuture: true })).body.stopped, true);
+  const before = (await admin.get(weeklyUrl)).body.schedules[0];
+  await school.setClock(parseJstDate(shift(input.date, 90)).toISOString());
+  assert.equal((await admin.get(weeklyUrl)).body.schedules[0].throughDate, before.throughDate);
+});
+
+test("same course identity keeps ownership through creation, manual overrides, renaming and ending", async () => {
+  const admin = await weeklyAdmin();
+  const input = courseInput();
+  const one = await admin.post("/api/admin/create-slot", { ...input, autoExtend: false });
+  const otherDay = [7, 14, 21].map(offset => shift(input.date, offset)).find(isOperatingDay)!;
+  const separate = await admin.post("/api/admin/create-slot", { ...input, date: otherDay, courseLabel: "別枠", autoExtend: false });
+  const created = await admin.post("/api/admin/create-slot", input);
+  assert.equal(created.status, 200);
+  const id = created.body.slots[0].weeklyCourseId;
+  const owner = async (slotId: string) => (await school.pool.query("SELECT weekly_course_id FROM class_slots WHERE id=$1", [slotId])).rows[0].weekly_course_id;
+  assert.equal(await owner(one.body.slots[0].id), id);
+  assert.equal(await owner(separate.body.slots[0].id), null);
+  await admin.put("/api/admin/update-slot", { id: separate.body.slots[0].id, courseLabel: input.courseLabel });
+  assert.equal(await owner(separate.body.slots[0].id), id);
+  const last = created.body.slots.at(-1);
+  await admin.post("/api/admin/delete-slot", { id: last.id });
+  const manual = await admin.post("/api/admin/create-slot", { ...input, date: formatJstDate(last.date), autoExtend: false });
+  assert.equal(await owner(manual.body.slots[0].id), id);
+  assert.equal((await admin.put(weeklyUrl + "/" + id + "/end", { endDate: input.date })).status, 200);
+  const after = [7, 14, 21].map(offset => shift(formatJstDate(last.date), offset)).find(isOperatingDay)!;
+  assert.equal((await admin.post("/api/admin/create-slot", { ...input, date: after, autoExtend: false })).status, 400);
+});
+
+test("invalid day deletion cannot normalize to an existing slot", async () => {
+  const admin = await weeklyAdmin();
+  const id = await insertLegacy("2027-03-01", "合成", "18:00");
+  for (const date of ["2027-02-29", "2027-02-30", "2027-03-01T00:00:00Z", null]) {
+    assert.equal((await admin.post("/api/admin/delete-slots-by-date", { date })).status, 400);
+    assert.ok(await slot(id));
+  }
+});
+
+test("end date is inclusive, existing bookings remain visible and a late sibling fails atomically", async () => {
+  const admin = await weeklyAdmin();
+  const input = courseInput();
+  const created = await admin.post("/api/admin/create-slot", input);
+  const [first, next] = created.body.slots;
+  const id = first.weeklyCourseId;
+  const existing = await family(2);
+  for (const item of existing.items) item.toSlotId = next.id;
+  const original = await school.api("/api/book-batch", existing);
+  assert.equal(original.status, 200);
+  const pending = await family(5, "ごうせいきょうだい");
+  for (const item of pending.items.slice(0, 4)) item.toSlotId = first.id;
+  pending.items[4].toSlotId = next.id;
+  const event = await admin.post("/api/admin/closure-events", {
+    name: "臨時休講", sharedCode: "SYNTHETIC1", usageLimit: 2, expiresAtISO: shift(input.date, 30), slotIds: [next.id],
+  });
+  assert.equal(event.status, 200);
+  assert.equal((await admin.put(weeklyUrl + "/" + id + "/end", { endDate: input.date })).status, 200);
+  assert.equal((await admin.post("/api/admin/closure-events/" + event.body.event.id + "/archive", {})).status, 200);
+  assert.deepEqual((await school.api("/api/book-batch", existing)).body, original.body);
+  assert.equal((await admin.get(weeklyUrl)).body.affected.length, 2);
+  assert.equal((await school.api("/api/book-batch", pending)).body.code, "BOOK_SLOT_CLOSED");
+  for (const item of pending.items) assert.equal(await absenceState(item.absenceId), "PENDING");
+  await assertOccupiedSeats(first.id, 0);
+  await assertOccupiedSeats(next.id, 2);
+  const search = (await school.api("/api/search-slots", school.input())).body;
+  assert.ok(search.some((row: any) => row.slotId === first.id));
+  assert.ok(!search.some((row: any) => row.slotId === next.id));
+  assert.equal((await school.api("/api/book", school.booking(pending.items[0].absenceId, "ごうせいきょうだいあ", next.id))).status, 400);
+  assert.equal((await admin.post("/api/admin/trial-participants", {
+    participantName: "合成体験", grade: "学年", swimLevel: "水準", slotId: next.id,
+  })).status, 400);
+  const daily = await admin.get("/api/admin/daily-lessons?date=" + formatJstDate(next.date));
+  assert.equal(daily.body.find((row: any) => row.id === next.id).acceptsParticipants, false);
+  assert.equal(daily.body.find((row: any) => row.id === next.id).makeupCount, 2);
+  const booked = await requestFor(existing.items[0].absenceId);
+  assert.equal((await school.api("/api/cancel-request/" + booked.id, { confirmCode: booked.confirm_code })).status, 200);
+  await assertOccupiedSeats(next.id, 1);
+  assert.equal((await admin.get(weeklyUrl)).body.affected.length, 1);
+});
+
+test("a closed legacy lesson never accepts new normal, transport or makeup submissions", async () => {
+  const admin = await weeklyAdmin();
+  const day = shift(school.dates.original, (4 - getJstDayOfWeek(parseJstDate(school.dates.original)) + 7) % 7);
+  const id = await insertLegacy(day, "休館日の既存枠", "18:00");
+  const absence = await school.absence();
+  const choices = await school.api("/api/class-slots?date=" + day + "&classBand=初級");
+  assert.deepEqual(choices.body.slots, []);
+  assert.deepEqual((await school.api("/api/transport/lessons?date=" + day)).body.slots, []);
+  assert.equal((await school.api("/api/absences", school.input(CHILD_B, { absentDateISO: day, originalSlotId: id }))).status, 400);
+  assert.equal((await school.api("/api/book", school.booking(absence.absenceId, CHILD_A, id))).status, 400);
+  assert.equal((await admin.post("/api/admin/create-slot", { ...courseInput(day), autoExtend: false })).status, 400);
+  assert.equal((await admin.post("/api/admin/create-slot", courseInput(day))).status, 400);
+  assert.equal(await absenceState(absence.absenceId), "PENDING");
+});
+
+test("normal roster updates account for old absence aliases and explicit values equal to the day's attendance", async () => {
+  const admin = await weeklyAdmin();
+  const input = courseInput();
+  const created = await admin.post("/api/admin/create-slot", input);
+  const [first, next] = created.body.slots;
+  const receipt = await school.absence(CHILD_A, { absentDateISO: input.date, originalSlotId: first.id });
+  await school.pool.query("INSERT INTO slot_id_aliases(legacy_slot_id,canonical_slot_id,source) VALUES ('old-attendance',$1,'test')", [first.id]);
+  await school.pool.query("UPDATE absences SET original_slot_id='old-attendance' WHERE id=$1", [receipt.absenceId]);
+  assert.equal((await admin.put("/api/admin/update-slot", {
+    id: first.id, applyToFuture: true, capacityLimit: 14, capacityCurrent: 7,
+  })).status, 200);
+  assert.equal((await slot(next.id)).capacity_current, 8);
+  assert.equal((await admin.put("/api/admin/update-slot", {
+    id: first.id, applyToFuture: true, capacityCurrent: 7, capacityCurrentIsRoster: true,
+  })).status, 200);
+  assert.equal((await slot(first.id)).capacity_current, 6);
+  assert.equal((await slot(next.id)).capacity_current, 7);
+  assert.equal((await school.api("/api/cancel-absence", { resumeToken: receipt.resumeToken })).status, 200);
+  assert.equal((await slot(first.id)).capacity_current, 7);
+});
+
+test("concurrent registration preserves legacy slot identities and moved-away aliases", async () => {
+  const admin = await weeklyAdmin();
+  const input = courseInput();
+  const other = [7, 14, 21].map(offset => shift(input.date, offset)).find(isOperatingDay)!;
+  const away = [28, 35, 42].map(offset => shift(input.date, offset)).find(isOperatingDay)!;
+  const original = await insertLegacy(other, "異なるコース", "16:00:00");
+  await school.pool.query("UPDATE class_slots SET id='legacy-time' WHERE id=$1", [original]);
+  const alias = buildCanonicalSlotId(away, input.startTime, "初級");
+  await school.pool.query("INSERT INTO slot_id_aliases(legacy_slot_id,canonical_slot_id,source) VALUES ($1,$2,'test')", [alias, school.ids.original]);
+  const results = await Promise.all([0, 1].map(() => admin.post("/api/admin/create-slot", input)));
+  assert.deepEqual(results.map(row => row.status).sort(), [200, 400]);
+  const slots = await school.pool.query("SELECT id,weekly_course_id FROM class_slots WHERE id IN ($1,$2,'legacy-time')", [original, alias]);
+  assert.deepEqual(slots.rows, [{ id: "legacy-time", weekly_course_id: null }]);
+  assert.equal((await admin.get(weeklyUrl)).body.schedules.length, 1);
 });

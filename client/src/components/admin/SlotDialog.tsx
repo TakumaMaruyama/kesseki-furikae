@@ -25,6 +25,7 @@ export type SlotDialogProps = {
 
 export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: SlotDialogProps) {
     const [classBandCapacities, setClassBandCapacities] = useState<Record<string, any>>({});
+    const [edited, setEdited] = useState({ capacityLimit: false, capacityCurrent: false });
     const { data: courses = [] } = useQuery<Course[]>({
         queryKey: ["/api/admin/courses"],
     });
@@ -37,7 +38,7 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
                 startTime: z.string().min(1, "開始時刻を入力してください"),
                 courseLabel: z.string().min(1, "コース名を入力してください"),
                 classBands: z.array(z.enum(["初級", "中級", "上級"])).min(1, "少なくとも1つのクラス帯を選択してください"),
-                isRecurring: z.boolean().optional(),
+                mode: z.enum(["ongoing", "period", "single"]),
                 recurringWeeks: z.number().min(1).max(MAX_RECURRING_SLOT_WEEKS).optional(),
                 applyToFuture: z.boolean().optional(),
             })
@@ -46,10 +47,10 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
             ? {
                 courseId: "",
                 date: formatJstDate(slot.date),
-                startTime: slot.startTime,
+                startTime: slot.startTime.slice(0, 5),
                 courseLabel: slot.courseLabel,
                 classBands: [slot.classBand],
-                isRecurring: false,
+                mode: "ongoing",
                 recurringWeeks: DEFAULT_RECURRING_SLOT_WEEKS,
                 applyToFuture: false,
             }
@@ -59,7 +60,7 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
                 startTime: "10:00",
                 courseLabel: "",
                 classBands: [],
-                isRecurring: false,
+                mode: "ongoing",
                 recurringWeeks: DEFAULT_RECURRING_SLOT_WEEKS,
                 applyToFuture: false,
             },
@@ -76,6 +77,7 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
 
     // 編集時の初期値設定
     useEffect(() => {
+        setEdited({ capacityLimit: false, capacityCurrent: false });
         if (slot) {
             const initialCapacities = {
                 [slot.classBand]: {
@@ -87,10 +89,10 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
             setClassBandCapacities(initialCapacities);
             form.reset({
                 date: formatJstDate(slot.date),
-                startTime: slot.startTime,
+                startTime: slot.startTime.slice(0, 5),
                 courseLabel: slot.courseLabel,
                 classBands: [slot.classBand],
-                isRecurring: false,
+                mode: "ongoing",
                 recurringWeeks: DEFAULT_RECURRING_SLOT_WEEKS,
                 applyToFuture: false,
             });
@@ -101,7 +103,7 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
                 startTime: "10:00",
                 courseLabel: "",
                 classBands: [],
-                isRecurring: false,
+                mode: "ongoing",
                 recurringWeeks: DEFAULT_RECURRING_SLOT_WEEKS,
                 applyToFuture: false,
             });
@@ -109,6 +111,8 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
     }, [slot, open, initialDate]);
 
     const selectedBands = form.watch("classBands") || [];
+    const mode = form.watch("mode");
+    const useRoster = !!slot?.weeklyCapacity && form.watch("applyToFuture");
     const recurringStartDate = form.watch("date");
     const recurringWeeks = form.watch("recurringWeeks");
     const recurringEndDateISO =
@@ -139,7 +143,12 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
         // クラス帯ごとの設定を含めて送信
         onSave({
             ...data,
+            autoExtend: data.mode === "ongoing",
+            isRecurring: data.mode === "period",
+            recurringWeeks: data.mode === "period" ? data.recurringWeeks : undefined,
             classBandCapacities,
+            edited,
+            capacityCurrentIsRoster: useRoster,
         });
     };
 
@@ -298,6 +307,7 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
                                                     value={classBandCapacities[band]?.capacityLimit ?? ''}
                                                     onChange={(e) => {
                                                         const value = e.target.value;
+                                                        setEdited(prev => ({ ...prev, capacityLimit: true }));
                                                         const newLimit = value === '' ? 0 : parseInt(value);
                                                         const current = classBandCapacities[band]?.capacityCurrent ?? 0;
                                                         setClassBandCapacities(prev => ({
@@ -314,12 +324,15 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
                                                 />
                                             </div>
                                             <div>
-                                                <Label className="text-xs mb-1 block">現在の参加者数</Label>
+                                                <Label className="text-xs mb-1 block">
+                                                    {slot && !form.watch("applyToFuture") ? "現在の参加者数" : "通常の在籍人数"}
+                                                </Label>
                                                 <Input
                                                     type="number"
                                                     value={classBandCapacities[band]?.capacityCurrent ?? ''}
                                                     onChange={(e) => {
                                                         const value = e.target.value;
+                                                        setEdited(prev => ({ ...prev, capacityCurrent: true }));
                                                         const newCurrent = value === '' ? 0 : parseInt(value);
                                                         const limit = classBandCapacities[band]?.capacityLimit ?? 0;
                                                         setClassBandCapacities(prev => ({
@@ -354,7 +367,7 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
                                                 </p>
                                                 {(classBandCapacities[band]?.trialParticipantCount ?? 0) > 0 && (
                                                     <p className="text-xs text-muted-foreground mt-1">
-                                                        体験者: {classBandCapacities[band].trialParticipantCount}名（現在人数に含む）
+                                                        体験者: {classBandCapacities[band].trialParticipantCount}名（別枠）
                                                     </p>
                                                 )}
                                             </div>
@@ -368,31 +381,27 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
                             <div className="border-t pt-4 mt-2">
                                 <FormField
                                     control={form.control}
-                                    name="isRecurring"
+                                    name="mode"
                                     render={({ field }) => (
-                                        <FormItem className="flex flex-row items-start space-x-3 space-y-0">
-                                            <FormControl>
-                                                <input
-                                                    type="checkbox"
-                                                    checked={field.value}
-                                                    onChange={field.onChange}
-                                                    className="mt-1"
-                                                    data-testid="checkbox-recurring"
-                                                />
-                                            </FormControl>
-                                            <div className="space-y-1 leading-none">
-                                                <FormLabel className="font-semibold">
-                                                    毎週繰り返し作成
-                                                </FormLabel>
-                                                <p className="text-sm text-muted-foreground">
-                                                    この枠を毎週同じ曜日・時間に自動作成します
-                                                </p>
-                                            </div>
+                                        <FormItem>
+                                            <FormLabel>開講期間</FormLabel>
+                                            <Select value={field.value} onValueChange={field.onChange}>
+                                                <FormControl>
+                                                    <SelectTrigger data-testid="select-slot-mode"><SelectValue /></SelectTrigger>
+                                                </FormControl>
+                                                <SelectContent>
+                                                    <SelectItem value="ongoing">毎週・終了なし</SelectItem>
+                                                    <SelectItem value="period">毎週・期間指定</SelectItem>
+                                                    <SelectItem value="single">この日だけ</SelectItem>
+                                                </SelectContent>
+                                            </Select>
+                                            <p className="text-xs text-muted-foreground">
+                                                木曜は休館です。1月は4〜31日、その他の月は1〜28日に開講します。
+                                            </p>
                                         </FormItem>
                                     )}
                                 />
-
-                                {form.watch("isRecurring") && (
+                                {mode === "period" && (
                                     <FormField
                                         control={form.control}
                                         name="recurringWeeks"
@@ -414,10 +423,10 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
                                                 </FormControl>
                                                 <p className="text-xs text-muted-foreground">
                                                     {field.value || 0}週間分の枠を作成します
-                                                    {recurringEndDateISO ? `（最終作成日: ${recurringEndDateISO}）` : ""}
+                                                    {recurringEndDateISO ? `（期間の最終日: ${recurringEndDateISO}）` : ""}
                                                 </p>
                                                 <p className="text-xs text-muted-foreground">
-                                                    1回で最大{MAX_RECURRING_SLOT_WEEKS}週間分まで作成できます
+                                                    最大{MAX_RECURRING_SLOT_WEEKS}週間。休館日は除きます。
                                                 </p>
                                                 <FormMessage />
                                             </FormItem>
@@ -438,17 +447,30 @@ export function SlotDialog({ slot, initialDate, open, onOpenChange, onSave }: Sl
                                                 <input
                                                     type="checkbox"
                                                     checked={field.value}
-                                                    onChange={field.onChange}
+                                                    onChange={event => {
+                                                        field.onChange(event);
+                                                        const defaults = event.target.checked && slot.weeklyCapacity ? slot.weeklyCapacity : slot;
+                                                        setClassBandCapacities(prev => ({
+                                                            ...prev,
+                                                            [slot.classBand]: {
+                                                                ...prev[slot.classBand],
+                                                                capacityLimit: edited.capacityLimit ? prev[slot.classBand].capacityLimit : defaults.capacityLimit,
+                                                                capacityCurrent: edited.capacityCurrent ? prev[slot.classBand].capacityCurrent : defaults.capacityCurrent,
+                                                            },
+                                                        }));
+                                                    }}
                                                     className="mt-1"
                                                     data-testid="checkbox-apply-to-future"
                                                 />
                                             </FormControl>
                                             <div className="space-y-1 leading-none">
                                                 <FormLabel className="font-semibold">
-                                                    この日以降すべての同一コースに適用
+                                                    この日以降の同じコースに適用
                                                 </FormLabel>
                                                 <p className="text-sm text-muted-foreground">
-                                                    同じ曜日・時間・クラス帯のコースすべてに人数設定を適用します
+                                                    {slot.weeklyCourseId
+                                                        ? "変更した定員・通常在籍数を今後の自動延長にも適用します。未選択ならこの日だけ変更します。"
+                                                        : "同じコース名・曜日・時間・クラス帯の枠に適用します。未選択ならこの日だけ変更します。"}
                                                 </p>
                                             </div>
                                         </FormItem>

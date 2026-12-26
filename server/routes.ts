@@ -52,6 +52,10 @@ import {
   isDeadlineExpired,
   isSlotStarted,
 } from "@shared/slotDateTime";
+import { isOperatingDay, isSlotOpen } from "@shared/operatingDays";
+import { weeklyCourses, weeklyCourseMigration, weeklyCourseEndSchema, slotIdAliases, lessonDateSchema } from "@shared/schema";
+import { createWeeklyCourses, ensureWeeklyCourses, lockSchedules, matchingSchedule, normalizedTime, occupiedSlots, setCourseEnd, updateWeeklyCapacity } from "./weeklyCourses";
+import { migrateWeeklyCourses } from "./weeklyCourseMigration";
 import { createClassSlots } from "./slotCreation";
 import {
   reconcileDriftedSlotIdConflict,
@@ -283,83 +287,84 @@ function withTrialParticipantCount<T extends typeof classSlots.$inferSelect>(
   };
 }
 
-async function rekeyDriftedSlotId(args: {
+async function rekeyDriftedSlotId(tx: Transaction, args: {
   currentSlot: typeof classSlots.$inferSelect;
   targetSlotId: string;
   targetSlotStartDateTime: Date;
 }) {
-  await db.transaction(async (tx) => {
-    const currentSlot = await getClassSlotByExactId(tx, args.currentSlot.id);
+  const currentSlot = await getClassSlotByExactId(tx, args.currentSlot.id);
 
-    if (!currentSlot) {
-      return;
-    }
+  if (!currentSlot) {
+    return;
+  }
 
-    if (currentSlot.id === args.targetSlotId) {
-      return;
-    }
+  if (currentSlot.id === args.targetSlotId) {
+    return;
+  }
 
-    const conflictingTarget = await getClassSlotByExactId(tx, args.targetSlotId);
-    if (conflictingTarget) {
-      throw new Error(SLOT_ID_REKEY_TARGET_EXISTS);
-    }
+  const conflictingTarget = await getClassSlotByExactId(tx, args.targetSlotId);
+  if (conflictingTarget) {
+    throw new Error(SLOT_ID_REKEY_TARGET_EXISTS);
+  }
 
-    await tx
-      .insert(classSlots)
-      .values({
-        id: args.targetSlotId,
-        date: currentSlot.date,
-        startTime: currentSlot.startTime,
-        courseLabel: currentSlot.courseLabel,
-        classBand: currentSlot.classBand,
-        isClosed: currentSlot.isClosed,
-        capacityLimit: currentSlot.capacityLimit,
-        capacityCurrent: currentSlot.capacityCurrent,
-        capacityMakeupUsed: currentSlot.capacityMakeupUsed || 0,
-        waitlistCount: currentSlot.waitlistCount || 0,
-        lessonStartDateTime: args.targetSlotStartDateTime,
-        lastNotifiedRequestId: currentSlot.lastNotifiedRequestId || null,
-        createdAt: currentSlot.createdAt,
-        updatedAt: new Date(),
-      });
-
-    await tx
-      .update(requests)
-      .set({
-        toSlotId: args.targetSlotId,
-        toSlotStartDateTime: args.targetSlotStartDateTime,
-      })
-      .where(eq(requests.toSlotId, currentSlot.id));
-
-    await tx
-      .update(absences)
-      .set({
-        originalSlotId: args.targetSlotId,
-        updatedAt: new Date(),
-      })
-      .where(eq(absences.originalSlotId, currentSlot.id));
-
-    await tx
-      .update(closureEventSlots)
-      .set({ slotId: args.targetSlotId })
-      .where(eq(closureEventSlots.slotId, currentSlot.id));
-
-    await tx
-      .update(trialParticipants)
-      .set({
-        slotId: args.targetSlotId,
-        updatedAt: new Date(),
-      })
-      .where(eq(trialParticipants.slotId, currentSlot.id));
-
-    await upsertSlotIdAlias(tx, {
-      legacySlotId: currentSlot.id,
-      canonicalSlotId: args.targetSlotId,
-      source: "rekey_drifted_slot_id",
+  await tx
+    .insert(classSlots)
+    .values({
+      id: args.targetSlotId,
+      date: currentSlot.date,
+      startTime: currentSlot.startTime,
+      courseLabel: currentSlot.courseLabel,
+      classBand: currentSlot.classBand,
+      isClosed: currentSlot.isClosed,
+      manualSlot: currentSlot.manualSlot,
+      weeklyCourseId: currentSlot.weeklyCourseId,
+      courseEndDate: currentSlot.courseEndDate,
+      capacityLimit: currentSlot.capacityLimit,
+      capacityCurrent: currentSlot.capacityCurrent,
+      capacityMakeupUsed: currentSlot.capacityMakeupUsed || 0,
+      waitlistCount: currentSlot.waitlistCount || 0,
+      lessonStartDateTime: args.targetSlotStartDateTime,
+      lastNotifiedRequestId: currentSlot.lastNotifiedRequestId || null,
+      createdAt: currentSlot.createdAt,
+      updatedAt: new Date(),
     });
 
-    await tx.delete(classSlots).where(eq(classSlots.id, currentSlot.id));
+  await tx
+    .update(requests)
+    .set({
+      toSlotId: args.targetSlotId,
+      toSlotStartDateTime: args.targetSlotStartDateTime,
+    })
+    .where(eq(requests.toSlotId, currentSlot.id));
+
+  await tx
+    .update(absences)
+    .set({
+      originalSlotId: args.targetSlotId,
+      updatedAt: new Date(),
+    })
+    .where(eq(absences.originalSlotId, currentSlot.id));
+
+  await tx
+    .update(closureEventSlots)
+    .set({ slotId: args.targetSlotId })
+    .where(eq(closureEventSlots.slotId, currentSlot.id));
+
+  await tx
+    .update(trialParticipants)
+    .set({
+      slotId: args.targetSlotId,
+      updatedAt: new Date(),
+    })
+    .where(eq(trialParticipants.slotId, currentSlot.id));
+
+  await upsertSlotIdAlias(tx, {
+    legacySlotId: currentSlot.id,
+    canonicalSlotId: args.targetSlotId,
+    source: "rekey_drifted_slot_id",
   });
+
+  await tx.delete(classSlots).where(eq(classSlots.id, currentSlot.id));
 }
 
 function summarizeAbsenceBatchBody(body: unknown) {
@@ -639,6 +644,7 @@ class DuplicateAbsenceError extends Error {
 }
 
 const PUBLIC_ABSENCE_CREATE_MESSAGES = new Set([
+  "休館日またはコース終了後の枠は受付できません。",
   "指定されたレッスン枠が見つかりません。",
   "休講対象枠のため通常欠席登録できません。休講用の共通コード導線をご利用ください。",
   "選択したレッスン枠の日付が欠席日と一致しません。",
@@ -795,11 +801,14 @@ async function createAbsenceRecordInTransaction(
 ): Promise<CreatedAbsenceInternal> {
   const absentDate = parseJstDate(entry.absentDateISO);
   const originalSlotRef = await resolveSlotReference(tx, entry.originalSlotId);
-  const originalSlot = originalSlotRef?.slot;
+  const originalSlot = originalSlotRef && (await lockSlots(tx, [originalSlotRef.canonicalSlotId]))[0];
   if (!originalSlotRef || !originalSlot) {
     throw new Error("指定されたレッスン枠が見つかりません。");
   }
 
+  if (!isSlotOpen({ ...originalSlot, isClosed: false })) {
+    throw new Error("休館日またはコース終了後の枠は受付できません。");
+  }
   if (options.sourceType === "NORMAL" && originalSlot.isClosed) {
     throw new Error("休講対象枠のため通常欠席登録できません。休講用の共通コード導線をご利用ください。");
   }
@@ -945,6 +954,29 @@ async function lockSlots(tx: Transaction, slotIds: string[]) {
   if (!slotIds.length) return [];
   return tx.select().from(classSlots)
     .where(inArray(classSlots.id, slotIds)).orderBy(asc(classSlots.id)).for("update");
+}
+
+async function deleteSelectedSlots(tx: Transaction, ids: string[]) {
+  const slots = await lockSlots(tx, ids);
+  let skipped = 0;
+  let deletedRequests = 0;
+  for (const slot of slots) {
+    const ref = await resolveSlotReference(tx, slot.id);
+    const known = ref!.knownSlotIds;
+    const [absence] = await tx.select({ id: absences.id }).from(absences).where(and(
+      inArray(absences.originalSlotId, known),
+      sql`${absences.makeupStatus} NOT IN ('CANCELLED', 'EXPIRED')`,
+    )).limit(1);
+    if (absence) {
+      skipped++;
+      continue;
+    }
+    const deleted = await tx.delete(requests).where(inArray(requests.toSlotId, known)).returning({ id: requests.id });
+    deletedRequests += deleted.length;
+    await tx.delete(classSlots).where(eq(classSlots.id, slot.id));
+  }
+  if (skipped && skipped === slots.length) throw new Error("対象枠には欠席登録があるため削除できません。");
+  return { success: true, count: slots.length - skipped, skipped, deletedRequests };
 }
 
 async function cancelAbsenceWithRelated(absenceId: string, options: CancelAbsenceOptions): Promise<CancelAbsenceResult> {
@@ -1271,7 +1303,7 @@ async function createMakeupBookings(
         }
       }
       if (slot.classBand !== details.declaredClassBand) throw new BookingError("BOOK_CLASS_BAND_MISMATCH", index);
-      if (slot.isClosed) throw new BookingError("BOOK_SLOT_CLOSED", index);
+      if (!isSlotOpen(slot)) throw new BookingError("BOOK_SLOT_CLOSED", index);
       if (isSlotStarted(slot, now)) throw new BookingError("BOOK_SLOT_STARTED", index);
       if (occupied.has(key)) throw new BookingError("BOOK_DUPLICATE_CHILD", index);
       occupied.add(key);
@@ -1449,6 +1481,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
       },
     })
   );
+
+  await ensureWeeklyCourses();
+  const refresh = setInterval(() => {
+    ensureWeeklyCourses().catch(() => console.error("定期コースの延長に失敗しました。"));
+  }, 60 * 60 * 1000);
+  refresh.unref();
+  app.use("/api", async (req, res, next) => {
+    if (req.path === "/admin/weekly-courses/preview") return next();
+    try {
+      await ensureWeeklyCourses();
+      next();
+    } catch {
+      res.status(503).json({ error: "振替枠の更新に失敗しました。再度お試しください。" });
+    }
+  });
 
   registerTransportRoutes(app, requireAdmin, requireStaff);
 
@@ -1835,6 +1882,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           const status = await getSlotAbsencesAndMakeups(slot.id);
           return {
             ...(status?.slot || slot),
+            acceptsParticipants: isSlotOpen(slot),
             absenceCount: status?.absences.filter((absence) => absence.reportType === "ABSENCE").length || 0,
             makeupCount: status?.makeupRequests.length || 0,
           };
@@ -2186,12 +2234,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const data = createTrialParticipantRequestSchema.parse(req.body);
 
-      const slot = await storage.getClassSlotById(data.slotId);
-      if (!slot) {
-        return res.status(400).json({ error: "指定された参加枠が見つかりません。" });
-      }
-
-      const created = await storage.createTrialParticipant(data);
+      const created = await db.transaction(async tx => {
+        const [slot] = await lockSlots(tx, [data.slotId]);
+        if (!slot || !isSlotOpen(slot)) throw new Error("指定された参加枠は受付対象外です。");
+        const [participant] = await tx.insert(trialParticipants).values(data).returning();
+        return participant;
+      });
       res.json({ success: true, trialParticipant: created });
     } catch (error: any) {
       res.status(400).json({ error: error.message });
@@ -2208,14 +2256,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ error: "指定された体験者が見つかりません。" });
       }
 
-      if (data.slotId) {
-        const slot = await storage.getClassSlotById(data.slotId);
-        if (!slot) {
-          return res.status(400).json({ error: "指定された参加枠が見つかりません。" });
+      const updated = await db.transaction(async tx => {
+        if (data.slotId && data.slotId !== existing.slotId) {
+          const [slot] = await lockSlots(tx, [data.slotId]);
+          if (!slot || !isSlotOpen(slot)) throw new Error("指定された参加枠は受付対象外です。");
         }
-      }
-
-      const updated = await storage.updateTrialParticipant(id, data);
+        const [participant] = await tx.update(trialParticipants).set({ ...data, updatedAt: new Date() })
+          .where(eq(trialParticipants.id, id)).returning();
+        return participant;
+      });
       if (!updated) {
         return res.status(404).json({ error: "指定された体験者が見つかりません。" });
       }
@@ -2366,9 +2415,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ error: "クラス帯を指定してください。" });
       }
 
-      const targetDate = parseJstDate(date);
+      const targetDate = parseJstDate(lessonDateSchema.parse(date));
       const slots = await storage.getClassSlotsByDateAndClassBand(targetDate, classBand);
-      const openSlots = slots.filter((slot) => !slot.isClosed);
+      const openSlots = slots.filter(isSlotOpen);
 
       const now = new Date();
       res.json({
@@ -2503,6 +2552,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const slots = await db
         .select({
           id: classSlots.id,
+          courseEndDate: classSlots.courseEndDate,
           date: classSlots.date,
           startTime: classSlots.startTime,
           classBand: classSlots.classBand,
@@ -2522,7 +2572,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         usageUsed: event.usageUsed,
         usageRemaining: Math.max(0, event.usageLimit - event.usageUsed),
         expiresAt: formatJstDate(event.expiresAt),
-        slots: slots.map((slot) => ({
+        slots: slots.filter(slot => isSlotOpen({ ...slot, isClosed: false })).map(({ courseEndDate, ...slot }) => ({
           ...slot,
           date: formatJstDate(slot.date),
         })),
@@ -2798,7 +2848,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const now = new Date();
 
       const slots = allSlots.filter((slot) =>
-        slot.classBand === data.declaredClassBand && !slot.isClosed && !isSlotStarted(slot, now)
+        slot.classBand === data.declaredClassBand && isSlotOpen(slot) && !isSlotStarted(slot, now)
       );
 
       const results = slots.map(slot => {
@@ -3294,16 +3344,81 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  app.get("/api/admin/weekly-courses", requireAdmin, async (_req, res) => {
+    try {
+      const schedules = await db.select().from(weeklyCourses)
+        .orderBy(asc(weeklyCourses.weekday), asc(weeklyCourses.startTime), asc(weeklyCourses.classBand));
+      const [migration] = await db.select().from(weeklyCourseMigration);
+      const [unresolved] = await db.select({ count: sql<number>`count(*)::int` }).from(classSlots)
+        .where(and(sql`${classSlots.weeklyCourseId} IS NULL`, eq(classSlots.manualSlot, false)));
+      const bookingSlots = db.select({
+        id: classSlots.id, date: classSlots.date, startTime: classSlots.startTime, courseLabel: classSlots.courseLabel,
+        classBand: classSlots.classBand, courseEndDate: classSlots.courseEndDate,
+        legacyId: slotIdAliases.legacySlotId,
+      }).from(classSlots).leftJoin(slotIdAliases, eq(slotIdAliases.canonicalSlotId, classSlots.id)).as("booking_slots");
+      const bookings = await db.selectDistinct({
+        id: requests.id, childName: requests.childName, date: bookingSlots.date,
+        startTime: bookingSlots.startTime, courseLabel: bookingSlots.courseLabel,
+        classBand: bookingSlots.classBand, courseEndDate: bookingSlots.courseEndDate,
+      }).from(requests).innerJoin(bookingSlots, sql`${requests.toSlotId} = ${bookingSlots.id} OR ${requests.toSlotId} = ${bookingSlots.legacyId}`)
+        .where(and(eq(requests.status, "確定"), gte(bookingSlots.date, startOfJstDay(new Date()))))
+        .orderBy(asc(bookingSlots.date), asc(bookingSlots.startTime));
+      const affected = bookings.filter(slot => !isSlotOpen({ ...slot, isClosed: false }))
+        .map(slot => ({ ...slot, date: formatJstDate(slot.date) }));
+      res.set("Cache-Control", "no-store").json({ schedules, applied: !!migration, affected, unresolved: unresolved.count });
+    } catch {
+      res.status(500).json({ error: "定期コースを読み込めませんでした。" });
+    }
+  });
+
+  app.get("/api/admin/weekly-courses/preview", requireAdmin, async (_req, res) => {
+    try {
+      const result = await db.transaction(async tx => {
+        await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`);
+        return migrateWeeklyCourses(tx, false);
+      });
+      res.set("Cache-Control", "no-store").json(result);
+    } catch {
+      res.status(500).json({ error: "移行対象を確認できませんでした。" });
+    }
+  });
+
+  app.post("/api/admin/weekly-courses/migrate", requireAdmin, async (req, res) => {
+    try {
+      z.object({ apply: z.literal(true) }).strict().parse(req.body);
+      const result = await db.transaction(tx => migrateWeeklyCourses(tx, true));
+      res.json({ applied: result.applied, migrated: result.migrated, linked: result.linked, unresolved: result.unresolved });
+    } catch {
+      res.status(400).json({ error: "移行状況を再読み込みして確認してください。" });
+    }
+  });
+
+  app.put("/api/admin/weekly-courses/:id/end", requireAdmin, async (req, res) => {
+    try {
+      const { endDate } = weeklyCourseEndSchema.parse(req.body);
+      const schedule = await db.transaction(async tx => {
+        await lockSchedules(tx);
+        return setCourseEnd(tx, req.params.id, endDate);
+      });
+      if (!schedule) return res.status(404).json({ error: "定期コースが見つかりません。" });
+      res.json({ success: true, schedule });
+    } catch {
+      res.status(400).json({ error: "終了日を確認して再度お試しください。" });
+    }
+  });
+
   app.get("/api/admin/slots", requireAdmin, async (req, res) => {
     try {
       const slots = await db.select().from(classSlots).orderBy(asc(classSlots.date), asc(classSlots.startTime));
-      const trialParticipantCounts = await storage.getTrialParticipantCountsBySlotIds(
-        slots.map((slot) => slot.id),
-      );
-      res.json(slots.map((slot) => withTrialParticipantCount(
-        slot,
-        trialParticipantCounts[slot.id] || 0,
-      )));
+      const trialParticipantCounts = await storage.getTrialParticipantCountsBySlotIds(slots.map(slot => slot.id));
+      const schedules = await db.select().from(weeklyCourses);
+      const capacities = new Map(schedules.map(course => [course.id, {
+        capacityLimit: course.capacityLimit, capacityCurrent: course.capacityCurrent,
+      }]));
+      res.json(slots.map(slot => ({
+        ...withTrialParticipantCount(slot, trialParticipantCounts[slot.id] || 0),
+        weeklyCapacity: slot.weeklyCourseId ? capacities.get(slot.weeklyCourseId) : undefined,
+      })));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -3313,65 +3428,48 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const data = createSlotRequestSchema.parse(req.body);
       let autoRepairedCount = 0;
-      const { createdSlots, skippedCount } = await createClassSlots({
-        getClassSlotByExactId: async (id) => {
-          const reconciliation = await reconcileDriftedSlotIdConflict({
-            getClassSlotByExactId: (slotId) => getClassSlotByExactId(db, slotId),
-            rekeySlotId: (args) => rekeyDriftedSlotId(args),
-          }, id);
-
-          if (reconciliation === "blocked") {
-            throw new Error("CREATE_SLOT_DRIFT_BLOCKED");
-          }
-
-          if (reconciliation === "repaired") {
-            autoRepairedCount += 1;
-          }
-
-          return getClassSlotByExactId(db, id);
-        },
-        createClassSlot: (slot) => storage.createClassSlot(slot),
-      }, data);
-
-      if (data.isRecurring && data.recurringWeeks) {
-        if (createdSlots.length === 0) {
-          return res.status(409).json({
-            error: "指定した期間・開始時刻・クラス帯の枠はすべて既に存在します。",
-            count: 0,
-            skippedCount,
-          });
-        }
-
-        res.json({
-          success: true,
-          count: createdSlots.length,
-          skippedCount,
-          autoRepairedCount,
-          message: skippedCount > 0
-            ? `${createdSlots.length}個の枠を作成しました（${skippedCount}個は既存枠と重複したためスキップ）`
-            : `${createdSlots.length}個の枠を作成しました`,
-          slots: createdSlots
-        });
-      } else {
-        if (createdSlots.length === 0) {
-          return res.status(409).json({
-            error: "指定した日付・開始時刻・クラス帯の枠は既に存在します。",
-            count: 0,
-            skippedCount,
-          });
-        }
-
-        res.json({
-          success: true,
-          count: createdSlots.length,
-          skippedCount,
-          autoRepairedCount,
-          message: skippedCount > 0
-            ? `${createdSlots.length}個の枠を作成しました（${skippedCount}個は既存枠と重複したためスキップ）`
-            : `${createdSlots.length}個の枠を作成しました`,
-          slots: createdSlots
+      const { createdSlots, skippedCount } = await db.transaction(async tx => {
+        await lockSchedules(tx);
+        if (data.autoExtend) return createWeeklyCourses(tx, data);
+        const start = parseJstDate(data.date);
+        const last = addJstDays(start, (data.isRecurring ? data.recurringWeeks! - 1 : 0) * 7);
+        const occupied = await occupiedSlots(tx, start, last);
+        const schedules = await tx.select().from(weeklyCourses);
+        if (!data.isRecurring && !isOperatingDay(data.date)) throw new Error("休館日は枠を作成できません。");
+        return createClassSlots({
+          getClassSlotByExactId: async id => {
+            const reconciliation = await reconcileDriftedSlotIdConflict({
+              getClassSlotByExactId: slotId => getClassSlotByExactId(tx, slotId),
+              rekeySlotId: args => rekeyDriftedSlotId(tx, args),
+            }, id);
+            if (reconciliation === "blocked") throw new Error("CREATE_SLOT_DRIFT_BLOCKED");
+            if (reconciliation === "repaired") autoRepairedCount++;
+            const existing = await getClassSlotByExactId(tx, id);
+            if (!existing && occupied.has(id) && reconciliation !== "repaired") {
+              throw new Error("同一の枠または移動元の枠IDが登録済みです。");
+            }
+            return existing;
+          },
+          createClassSlot: async slot => {
+            const schedule = matchingSchedule(schedules, slot);
+            if (schedule?.endDate && formatJstDate(slot.date) > schedule.endDate) {
+              throw new Error("この定期コースは終了しています。");
+            }
+            const [created] = await tx.insert(classSlots).values({
+              ...slot, manualSlot: true, weeklyCourseId: schedule?.id, courseEndDate: schedule?.endDate,
+            }).returning();
+            return created;
+          },
+        }, data);
+      });
+      if (!createdSlots.length && !data.autoExtend) {
+        return res.status(409).json({
+          error: "作成できる枠がありません。休館日と既存枠を確認してください。",
+          count: 0, skippedCount,
         });
       }
+      res.json({ success: true, count: createdSlots.length, skippedCount, autoRepairedCount,
+        message: `${createdSlots.length}個の枠を作成しました`, slots: createdSlots });
     } catch (error: any) {
       if (error.message === "CREATE_SLOT_DRIFT_BLOCKED") {
         return res.status(409).json({
@@ -3386,89 +3484,111 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const data = updateSlotRequestSchema.parse(req.body);
 
-      const existing = await storage.getClassSlotById(data.id);
-      if (!existing) {
-        return res.status(404).json({ error: "指定された枠が見つかりません。" });
-      }
-
-      const existingDateISO = getSlotDateISO(existing);
-      const existingClassBand = existing.classBand as "初級" | "中級" | "上級";
-      const existingCanonicalSlotId = buildCanonicalSlotId(existingDateISO, existing.startTime, existingClassBand);
-      const targetDateISO = data.date || existingDateISO;
-      const targetStartTime = data.startTime || existing.startTime;
-      const targetClassBand = (data.classBand || existingClassBand) as "初級" | "中級" | "上級";
-      const targetSlotId = buildCanonicalSlotId(targetDateISO, targetStartTime, targetClassBand);
-      const keyFieldsChanged = targetSlotId !== existingCanonicalSlotId;
-
-      const updateData: any = {};
-      if (data.date) updateData.date = parseJstDate(data.date);
-      if (data.startTime) updateData.startTime = data.startTime;
-      if (data.courseLabel) updateData.courseLabel = data.courseLabel;
-      if (data.classBand) updateData.classBand = data.classBand;
-      if (data.capacityLimit !== undefined) updateData.capacityLimit = data.capacityLimit;
-      if (data.capacityCurrent !== undefined) updateData.capacityCurrent = data.capacityCurrent;
-
-      if (data.date && data.startTime) {
-        updateData.lessonStartDateTime = parseJstDateTime(data.date, data.startTime);
-      } else if (data.date) {
-        updateData.lessonStartDateTime = parseJstDateTime(data.date, existing.startTime);
-      } else if (data.startTime) {
-        const dateStr = getSlotDateISO(existing);
-        updateData.lessonStartDateTime = parseJstDateTime(dateStr, data.startTime);
-      }
-
-      if (data.applyToFuture) {
-        if (keyFieldsChanged) {
-          throw new Error("UPDATE_SLOT_KEY_CHANGE_APPLY_TO_FUTURE_UNSUPPORTED");
+      const result = await db.transaction(async tx => {
+        await lockSchedules(tx);
+        const reference = await resolveSlotReference(tx, data.id);
+        const existing = reference && (await lockSlots(tx, [reference.canonicalSlotId]))[0];
+        if (!existing) {
+          return null;
         }
 
-        const currentDate = existing.date;
-        const dayOfWeek = getJstDayOfWeek(currentDate);
+        const existingDateISO = getSlotDateISO(existing);
+        const existingClassBand = existing.classBand as "初級" | "中級" | "上級";
+        const existingCanonicalSlotId = buildCanonicalSlotId(existingDateISO, existing.startTime, existingClassBand);
+        const targetDateISO = data.date || existingDateISO;
+        const targetStartTime = data.startTime || existing.startTime;
+        const targetClassBand = (data.classBand || existingClassBand) as "初級" | "中級" | "上級";
+        const targetSlotId = buildCanonicalSlotId(targetDateISO, targetStartTime, targetClassBand);
+        const keyFieldsChanged = targetSlotId !== existingCanonicalSlotId;
 
-        const allSlots = await db.select().from(classSlots)
-          .where(and(
-            eq(classSlots.startTime, existing.startTime),
-            eq(classSlots.classBand, existing.classBand),
-            eq(classSlots.courseLabel, existing.courseLabel),
-            gte(classSlots.date, currentDate)
-          ));
-
-        const sameDaySlots = allSlots.filter(slot => getJstDayOfWeek(slot.date) === dayOfWeek);
-
-        let updatedCount = 0;
-        for (const slot of sameDaySlots) {
-          const slotUpdateData: any = {};
-          if (data.capacityLimit !== undefined) slotUpdateData.capacityLimit = data.capacityLimit;
-          if (data.capacityCurrent !== undefined) slotUpdateData.capacityCurrent = data.capacityCurrent;
-          if (data.courseLabel) slotUpdateData.courseLabel = data.courseLabel;
-
-          if (Object.keys(slotUpdateData).length > 0) {
-            await storage.updateClassSlot(slot.id, slotUpdateData);
-            updatedCount++;
+        if (keyFieldsChanged && (!isOperatingDay(targetDateISO) || (existing.courseEndDate && targetDateISO > existing.courseEndDate))) {
+          throw new Error("休館日またはコース終了後には移動できません。");
+        }
+        const updateData: any = {};
+        if (!existing.weeklyCourseId && (keyFieldsChanged || data.courseLabel)) {
+          const schedule = matchingSchedule(await tx.select().from(weeklyCourses), {
+            date: parseJstDate(targetDateISO), startTime: targetStartTime,
+            classBand: targetClassBand, courseLabel: data.courseLabel ?? existing.courseLabel,
+          });
+          if (schedule?.endDate && targetDateISO > schedule.endDate) throw new Error("この定期コースは終了しています。");
+          if (schedule) {
+            updateData.weeklyCourseId = schedule.id;
+            updateData.courseEndDate = schedule.endDate;
           }
         }
+        if (data.date) updateData.date = parseJstDate(data.date);
+        if (data.startTime) updateData.startTime = data.startTime;
+        if (data.courseLabel) updateData.courseLabel = data.courseLabel;
+        if (data.classBand) updateData.classBand = data.classBand;
+        if (data.capacityLimit !== undefined) updateData.capacityLimit = data.capacityLimit;
+        if (data.capacityCurrent !== undefined) updateData.capacityCurrent = data.capacityCurrent;
 
-        res.json({
-          success: true,
-          message: `${updatedCount}個の枠を更新しました`,
-          count: updatedCount,
-        });
-      } else {
-        if (!keyFieldsChanged) {
-          const updated = await storage.updateClassSlot(existing.id, updateData);
-          return res.json({ success: true, slot: updated });
+        if (data.date && data.startTime) {
+          updateData.lessonStartDateTime = parseJstDateTime(data.date, data.startTime);
+        } else if (data.date) {
+          updateData.lessonStartDateTime = parseJstDateTime(data.date, existing.startTime);
+        } else if (data.startTime) {
+          const dateStr = getSlotDateISO(existing);
+          updateData.lessonStartDateTime = parseJstDateTime(dateStr, data.startTime);
         }
 
-        const replacementSlot = await db.transaction(async (tx) => {
-          const conflict = await tx
-            .select({ id: classSlots.id })
-            .from(classSlots)
-            .where(eq(classSlots.id, targetSlotId))
-            .limit(1);
-          if (conflict.length > 0) {
-            throw new Error("UPDATE_SLOT_ID_CONFLICT");
+        if (data.applyToFuture) {
+          if (keyFieldsChanged) {
+            throw new Error("UPDATE_SLOT_KEY_CHANGE_APPLY_TO_FUTURE_UNSUPPORTED");
           }
 
+          if (existing.weeklyCourseId) {
+            const changes = {
+              capacityLimit: data.capacityLimit,
+              capacityCurrent: !data.capacityCurrentIsRoster && data.capacityCurrent === existing.capacityCurrent
+                && data.capacityLimit !== undefined ? undefined : data.capacityCurrent,
+              courseLabel: data.courseLabel === existing.courseLabel ? undefined : data.courseLabel,
+            };
+            const count = Object.values(changes).some(value => value !== undefined)
+              ? await updateWeeklyCapacity(tx, existing, changes) : 0;
+            return { success: true, count };
+          }
+          if (updateData.weeklyCourseId) throw new Error("定期コースに合流する変更は1枠ずつ行ってください。");
+          const currentDate = existing.date;
+          const dayOfWeek = getJstDayOfWeek(currentDate);
+
+          const allSlots = await tx.select().from(classSlots)
+            .where(and(
+              sql`left(${classSlots.startTime}, 5) = ${existing.startTime.slice(0, 5)}`,
+              sql`${classSlots.weeklyCourseId} IS NULL`,
+              eq(classSlots.classBand, existing.classBand),
+              eq(classSlots.courseLabel, existing.courseLabel),
+              gte(classSlots.date, currentDate)
+            ));
+
+          const sameDaySlots = allSlots.filter(slot => getJstDayOfWeek(slot.date) === dayOfWeek);
+
+          let updatedCount = 0;
+          for (const slot of sameDaySlots) {
+            const slotUpdateData: any = {};
+            if (data.capacityLimit !== undefined) slotUpdateData.capacityLimit = data.capacityLimit;
+            if (data.capacityCurrent !== undefined) slotUpdateData.capacityCurrent = data.capacityCurrent;
+            if (data.courseLabel) slotUpdateData.courseLabel = data.courseLabel;
+
+            if (Object.keys(slotUpdateData).length > 0) {
+              await tx.update(classSlots).set({ ...slotUpdateData, updatedAt: new Date() }).where(eq(classSlots.id, slot.id));
+              updatedCount++;
+            }
+          }
+
+          return {
+            success: true,
+            message: `${updatedCount}個の枠を更新しました`,
+            count: updatedCount,
+          };
+        } else {
+          if (!keyFieldsChanged) {
+            const [updated] = await tx.update(classSlots).set({ ...updateData, updatedAt: new Date() }).where(eq(classSlots.id, existing.id)).returning();
+            return { success: true, slot: updated };
+          }
+
+          const targetDate = parseJstDate(targetDateISO);
+          if ((await occupiedSlots(tx, targetDate, targetDate)).has(targetSlotId)) throw new Error("UPDATE_SLOT_ID_CONFLICT");
           const [createdSlot] = await tx
             .insert(classSlots)
             .values({
@@ -3478,6 +3598,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
               courseLabel: updateData.courseLabel || existing.courseLabel,
               classBand: updateData.classBand || existing.classBand,
               isClosed: existing.isClosed,
+              manualSlot: existing.manualSlot,
+              weeklyCourseId: updateData.weeklyCourseId ?? existing.weeklyCourseId,
+              courseEndDate: updateData.courseEndDate ?? existing.courseEndDate,
               capacityLimit: updateData.capacityLimit ?? existing.capacityLimit,
               capacityCurrent: updateData.capacityCurrent ?? existing.capacityCurrent,
               capacityMakeupUsed: existing.capacityMakeupUsed || 0,
@@ -3533,11 +3656,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
           await tx.delete(classSlots).where(eq(classSlots.id, existing.id));
 
-          return createdSlot;
-        });
-
-        return res.json({ success: true, slot: replacementSlot });
-      }
+          return { success: true, slot: createdSlot };
+        }
+      });
+      if (!result) return res.status(404).json({ error: "指定された枠が見つかりません。" });
+      res.json(result);
     } catch (error: any) {
       if (error.message === "UPDATE_SLOT_ID_CONFLICT") {
         return res.status(400).json({ error: "更新後の枠IDが既存枠と重複するため、更新できません。" });
@@ -3552,82 +3675,30 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/admin/delete-slot", requireAdmin, async (req, res) => {
     try {
       const data = deleteSlotRequestSchema.parse(req.body);
-
-      const existing = await storage.getClassSlotById(data.id);
-      if (!existing) {
-        return res.status(404).json({ error: "指定された枠が見つかりません。" });
-      }
-
-      if (!data.applyToFuture) {
-        const slotAbsences = await storage.getAbsencesByOriginalSlotId(data.id);
-        if (slotAbsences.length > 0) {
-          return res.status(400).json({
-            error: "この枠には欠席登録があるため削除できません。先に欠席登録を削除してください。"
-          });
+      const result = await db.transaction(async tx => {
+        await lockSchedules(tx);
+        const existing = (await resolveSlotReference(tx, data.id))?.slot;
+        if (!existing) return null;
+        if (!data.applyToFuture) return deleteSelectedSlots(tx, [existing.id]);
+        if (existing.weeklyCourseId) {
+          const previousDay = formatJstDate(addJstDays(existing.date, -1));
+          const endDate = existing.courseEndDate && existing.courseEndDate < previousDay
+            ? existing.courseEndDate : previousDay;
+          await setCourseEnd(tx, existing.weeklyCourseId, endDate);
+          return { success: true, stopped: true, count: 0, skipped: 0, deletedRequests: 0 };
         }
-
-        const slotRequests = await storage.getRequestsBySlotId(data.id);
-        for (const request of slotRequests) {
-          await storage.deleteRequest(request.id);
-        }
-
-        await storage.deleteClassSlot(existing.id);
-
-        return res.json({
-          success: true,
-          message: "枠を削除しました。",
-          count: 1,
-          skipped: 0,
-          deletedRequests: slotRequests.length,
-        });
-      }
-
-      const dayOfWeek = getJstDayOfWeek(existing.date);
-      const allCandidateSlots = await db
-        .select()
-        .from(classSlots)
-        .where(and(
-          eq(classSlots.startTime, existing.startTime),
+        const candidates = await tx.select().from(classSlots).where(and(
+          sql`left(${classSlots.startTime}, 5) = ${existing.startTime.slice(0, 5)}`,
+          sql`${classSlots.weeklyCourseId} IS NULL`,
           eq(classSlots.classBand, existing.classBand),
           eq(classSlots.courseLabel, existing.courseLabel),
           gte(classSlots.date, existing.date),
         ));
-      const targetSlots = allCandidateSlots.filter((slot) => getJstDayOfWeek(slot.date) === dayOfWeek);
-
-      let deletedCount = 0;
-      let skippedCount = 0;
-      let deletedRequestCount = 0;
-
-      for (const slot of targetSlots) {
-        const slotAbsences = await storage.getAbsencesByOriginalSlotId(slot.id);
-        if (slotAbsences.length > 0) {
-          skippedCount++;
-          continue;
-        }
-
-        const slotRequests = await storage.getRequestsBySlotId(slot.id);
-        for (const request of slotRequests) {
-          await storage.deleteRequest(request.id);
-        }
-
-        deletedRequestCount += slotRequests.length;
-        await storage.deleteClassSlot(slot.id);
-        deletedCount++;
-      }
-
-      if (skippedCount > 0 && deletedCount === 0) {
-        return res.status(400).json({
-          error: `対象の${skippedCount}件の枠には欠席登録があるため削除できませんでした。`
-        });
-      }
-
-      return res.json({
-        success: true,
-        message: `${deletedCount}件の枠を削除しました。`,
-        count: deletedCount,
-        skipped: skippedCount,
-        deletedRequests: deletedRequestCount,
+        return deleteSelectedSlots(tx, candidates.filter(slot =>
+          getJstDayOfWeek(slot.date) === getJstDayOfWeek(existing.date)).map(slot => slot.id));
       });
+      if (!result) return res.status(404).json({ error: "指定された枠が見つかりません。" });
+      res.json(result);
     } catch (error: any) {
       res.status(400).json({ error: error.message });
     }
@@ -3635,39 +3706,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/admin/delete-slots-bulk", requireAdmin, async (req, res) => {
     try {
-      const { slotIds } = req.body;
-      if (!Array.isArray(slotIds)) {
-        return res.status(400).json({ error: "slotIdsは配列である必要があります。" });
-      }
-
-      let deletedCount = 0;
-      let skippedCount = 0;
-      for (const slotId of slotIds) {
-        const existing = await storage.getClassSlotById(slotId);
-        if (!existing) continue;
-
-        const slotAbsences = await storage.getAbsencesByOriginalSlotId(slotId);
-        if (slotAbsences.length > 0) {
-          skippedCount++;
-          continue;
-        }
-
-        const slotRequests = await storage.getRequestsBySlotId(slotId);
-        for (const request of slotRequests) {
-          await storage.deleteRequest(request.id);
-        }
-
-        await storage.deleteClassSlot(existing.id);
-        deletedCount++;
-      }
-
-      if (skippedCount > 0 && deletedCount === 0) {
-        return res.status(400).json({
-          error: `選択した${skippedCount}件の枠には欠席登録があるため削除できませんでした。`
-        });
-      }
-
-      res.json({ success: true, count: deletedCount, skipped: skippedCount });
+      const ids = z.array(z.string().min(1)).parse(req.body.slotIds);
+      const result = await db.transaction(async tx => {
+        await lockSchedules(tx);
+        const slots = await Promise.all(ids.map(id => resolveSlotReference(tx, id)));
+        return deleteSelectedSlots(tx, slots.flatMap(ref => ref ? [ref.canonicalSlotId] : []));
+      });
+      res.json(result);
     } catch (error: any) {
       res.status(400).json({ error: error.message });
     }
@@ -3675,42 +3720,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/admin/delete-slots-by-date", requireAdmin, async (req, res) => {
     try {
-      const { date } = req.body;
-      if (!date) {
-        return res.status(400).json({ error: "dateは必須です。" });
-      }
-
-      const allSlots = await storage.getAllClassSlots();
-      const slotsOnDate = allSlots.filter(slot => {
-        const slotDate = formatJstDate(slot.date);
-        return slotDate === date;
+      const day = parseJstDate(lessonDateSchema.parse(req.body.date));
+      const result = await db.transaction(async tx => {
+        await lockSchedules(tx);
+        const slots = await tx.select({ id: classSlots.id }).from(classSlots).where(and(
+          gte(classSlots.date, day), lt(classSlots.date, addJstDays(day, 1)),
+        ));
+        return deleteSelectedSlots(tx, slots.map(slot => slot.id));
       });
-
-      let deletedCount = 0;
-      let skippedCount = 0;
-      for (const slot of slotsOnDate) {
-        const slotAbsences = await storage.getAbsencesByOriginalSlotId(slot.id);
-        if (slotAbsences.length > 0) {
-          skippedCount++;
-          continue;
-        }
-
-        const slotRequests = await storage.getRequestsBySlotId(slot.id);
-        for (const request of slotRequests) {
-          await storage.deleteRequest(request.id);
-        }
-
-        await storage.deleteClassSlot(slot.id);
-        deletedCount++;
-      }
-
-      if (skippedCount > 0 && deletedCount === 0) {
-        return res.status(400).json({
-          error: `この日の${skippedCount}件の枠には欠席登録があるため削除できませんでした。`
-        });
-      }
-
-      res.json({ success: true, count: deletedCount, skipped: skippedCount });
+      res.json(result);
     } catch (error: any) {
       res.status(400).json({ error: error.message });
     }

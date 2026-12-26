@@ -14,6 +14,8 @@ import { useLocation, useSearch } from "wouter";
 import type { ClassSlotWithTrialParticipantCount } from "@shared/schema";
 import { formatJstDate, parseJstDate } from "@shared/jst";
 import { getMakeupCapacityLimit, getRemainingCapacity } from "@shared/capacity";
+import { WeeklyCourses } from "@/components/admin/WeeklyCourses";
+import { isOperatingDay, isSlotOpen } from "@shared/operatingDays";
 import { Calendar } from "@/components/ui/calendar";
 
 // Import extracted admin components
@@ -97,6 +99,7 @@ export default function AdminPage() {
   const [editingSlotData, setEditingSlotData] = useState<ClassSlotWithTrialParticipantCount | null>(null);
   const [viewMode, setViewMode] = useState<"list" | "calendar">("calendar");
   const [selectedDate, setSelectedDate] = useState<Date | undefined>(new Date());
+  const [calendarMonth, setCalendarMonth] = useState(new Date());
   const [selectedSlots, setSelectedSlots] = useState<Set<string>>(new Set());
   const [closureEventName, setClosureEventName] = useState("");
   const [closureSharedCode, setClosureSharedCode] = useState("");
@@ -129,6 +132,7 @@ export default function AdminPage() {
     try {
       await apiRequest("POST", "/api/staff/logout", {});
       setIsAuthenticated(false);
+      queryClient.clear();
     } catch (error) {
       console.error("Logout error:", error);
     }
@@ -192,11 +196,14 @@ export default function AdminPage() {
 
       const firstCreatedDate = response?.slots?.[0]?.date;
       if (firstCreatedDate) {
-        setSelectedDate(parseJstDate(formatJstDate(firstCreatedDate)));
+        const firstDay = parseJstDate(formatJstDate(firstCreatedDate));
+        setSelectedDate(firstDay);
+        setCalendarMonth(firstDay);
         setViewMode("calendar");
       }
 
-      await queryClient.invalidateQueries({ queryKey: ["/api/admin/slots"] });
+      await Promise.all(["/api/admin/slots", "/api/admin/weekly-courses"].map(path =>
+        queryClient.invalidateQueries({ queryKey: [path] })));
       setShowSlotDialog(false);
       setEditingSlotData(null);
     },
@@ -217,6 +224,7 @@ export default function AdminPage() {
         description: "枠を更新しました。",
       });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/slots"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/weekly-courses"] });
       setShowSlotDialog(false);
       setEditingSlotData(null);
     },
@@ -235,7 +243,7 @@ export default function AdminPage() {
     onSuccess: (response: any, variables) => {
       const skipped = response?.skipped ?? 0;
       const count = response?.count ?? (variables.applyToFuture ? 0 : 1);
-      let description = variables.applyToFuture
+      let description = response?.stopped ? "受付と自動延長を停止しました。予約・欠席は保持されます。" : variables.applyToFuture
         ? `${count}件の枠を削除しました。`
         : "枠を削除しました。";
 
@@ -248,6 +256,7 @@ export default function AdminPage() {
         description,
       });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/slots"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/weekly-courses"] });
     },
     onError: (error: any) => {
       toast({
@@ -270,6 +279,7 @@ export default function AdminPage() {
         description,
       });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/slots"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/weekly-courses"] });
       setSelectedSlots(new Set());
     },
     onError: (error: any) => {
@@ -293,6 +303,7 @@ export default function AdminPage() {
         description,
       });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/slots"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/weekly-courses"] });
     },
     onError: (error: any) => {
       toast({
@@ -318,6 +329,7 @@ export default function AdminPage() {
       });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/closure-events"] });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/slots"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/weekly-courses"] });
       setClosureEventName("");
       setClosureSharedCode("");
       setClosureUsageLimit(30);
@@ -344,6 +356,7 @@ export default function AdminPage() {
       });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/closure-events"] });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/slots"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/weekly-courses"] });
     },
     onError: (error: any) => {
       toast({
@@ -508,11 +521,15 @@ export default function AdminPage() {
   const confirmAndDeleteSlot = async (slot: ClassSlotWithTrialParticipantCount) => {
     try {
       const applyToFuture = confirm(
-        "削除範囲を選択してください。\n\nOK: この日以降の同一枠（同曜日・同時刻・同クラス帯・同コース名）も削除\nキャンセル: この枠のみ削除"
+        slot.weeklyCourseId
+          ? "対象を選択してください。\n\nOK: この日以降の受付と自動延長を停止\nキャンセル: この枠のみ削除"
+          : "削除範囲を選択してください。\n\nOK: この日以降の同一枠（同曜日・同時刻・同クラス帯・同コース名）も削除\nキャンセル: この枠のみ削除"
       );
 
       let message = `${slot.courseLabel}の枠を削除しますか？`;
-      if (applyToFuture) {
+      if (applyToFuture && slot.weeklyCourseId) {
+        message = `${slot.courseLabel}のこの日以降の受付と自動延長を停止しますか？\n予約・欠席は保持されます。`;
+      } else if (applyToFuture) {
         message = `${slot.courseLabel}の枠と、この日以降の同一枠を削除しますか？\n\n※欠席登録がある枠はスキップされます。\n※対象枠にある申し込みはすべて削除されます。`;
       } else {
         const { count, confirmedCount } = await fetchSlotRequestsCount(slot.id);
@@ -587,6 +604,7 @@ export default function AdminPage() {
           <DashboardOverview />
         </div>
 
+        <WeeklyCourses showSchedules={false} />
         <Tabs value={activeTab} onValueChange={(tab) => setLocation(`/admin?tab=${tab}`, { replace: true })} className="w-full">
           <TabsList className="grid w-full max-w-5xl grid-cols-2 sm:grid-cols-4 h-auto gap-1">
             <TabsTrigger value="daily-status" data-testid="tab-daily-status" className="text-base">
@@ -613,15 +631,16 @@ export default function AdminPage() {
           </TabsContent>
 
           <TabsContent value="slots" className="mt-6">
+            <WeeklyCourses showSchedules />
             <Card className="border-2">
-              <CardHeader className="p-6 flex-row items-center justify-between gap-4 space-y-0">
+              <CardHeader className="p-4 sm:p-6 flex-row flex-wrap items-center justify-between gap-4 space-y-0">
                 <div>
                   <CardTitle className="text-xl">振替枠管理</CardTitle>
                   <p className="text-sm text-muted-foreground mt-1">
                     コース設定と振替可能枠の管理
                   </p>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <div className="flex border-2 rounded-lg overflow-hidden">
                     <Button
                       variant={viewMode === "list" ? "default" : "ghost"}
@@ -695,6 +714,8 @@ export default function AdminPage() {
                         mode="single"
                         selected={selectedDate}
                         onSelect={setSelectedDate}
+                        month={calendarMonth}
+                        onMonthChange={setCalendarMonth}
                         className="rounded-md border"
                         locale={ja}
                         modifiers={{
@@ -766,6 +787,9 @@ export default function AdminPage() {
                                                   )}
                                                 </div>
                                                 <p className="text-sm text-muted-foreground">{slot.courseLabel}</p>
+                                                {!isSlotOpen(slot) && !slot.isClosed && (
+                                                  <Badge variant="destructive">{isOperatingDay(formatJstDate(slot.date)) ? "終了後" : "休館日"}</Badge>
+                                                )}
                                                 <div className="grid grid-cols-2 gap-2 text-sm">
                                                   <div>
                                                     <span className="text-muted-foreground">振替可能枠: </span>
@@ -884,6 +908,9 @@ export default function AdminPage() {
                                                   <p className="text-xs text-muted-foreground mb-1">時刻・コース</p>
                                                   <p className="font-semibold">{slot.startTime}</p>
                                                   <p className="text-sm text-muted-foreground">{slot.courseLabel}</p>
+                                                {!isSlotOpen(slot) && !slot.isClosed && (
+                                                  <Badge variant="destructive">{isOperatingDay(formatJstDate(slot.date)) ? "終了後" : "休館日"}</Badge>
+                                                )}
                                                 </div>
                                                 <div>
                                                   <p className="text-xs text-muted-foreground mb-1">クラス帯</p>
@@ -1131,8 +1158,9 @@ export default function AdminPage() {
               startTime: data.startTime,
               courseLabel: data.courseLabel,
               classBand: classBand,
-              capacityLimit: capacityData?.capacityLimit,
-              capacityCurrent: capacityData?.capacityCurrent,
+              capacityLimit: data.edited.capacityLimit ? capacityData?.capacityLimit : undefined,
+              capacityCurrent: data.edited.capacityCurrent ? capacityData?.capacityCurrent : undefined,
+              capacityCurrentIsRoster: data.capacityCurrentIsRoster,
               applyToFuture: data.applyToFuture,
             });
           } else {

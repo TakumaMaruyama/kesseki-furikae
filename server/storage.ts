@@ -34,6 +34,7 @@ import {
 } from "@shared/schema";
 import { addJstDays, endOfJstDay, startOfJstDay } from "@shared/jst";
 import { getDayOfWeekLabelForDate, isNewEnrolleeVisibleOnDate } from "@shared/newEnrolleeVisibility";
+import { isSlotOpen } from "@shared/operatingDays";
 import { isSlotStarted } from "@shared/slotDateTime";
 import { db } from "./db";
 import { eq, and, gte, lte, lt, asc, desc, inArray, sql } from "drizzle-orm";
@@ -374,6 +375,8 @@ export class DatabaseStorage implements IStorage {
     const slots = await db.select({
       date: classSlots.date,
       startTime: classSlots.startTime,
+      isClosed: classSlots.isClosed,
+      courseEndDate: classSlots.courseEndDate,
     })
       .from(classSlots)
       .where(and(
@@ -381,7 +384,7 @@ export class DatabaseStorage implements IStorage {
         eq(classSlots.isClosed, false),
       ));
 
-    return slots.filter((slot) => !isSlotStarted(slot, now)).length;
+    return slots.filter((slot) => isSlotOpen(slot) && !isSlotStarted(slot, now)).length;
   }
 
   async incrementClassSlotMakeup(id: string): Promise<ClassSlot | undefined> {

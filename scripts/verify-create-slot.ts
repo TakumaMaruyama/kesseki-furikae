@@ -19,6 +19,9 @@ function createMemoryDeps(initialSlots: ClassSlot[] = []): SlotCreationDeps & Sl
       const slot: ClassSlot = {
         ...data,
         isClosed: false,
+        manualSlot: true,
+        weeklyCourseId: null,
+        courseEndDate: null,
         createdAt: new Date("2026-06-02T00:00:00.000Z"),
         updatedAt: new Date("2026-06-02T00:00:00.000Z"),
       };
@@ -61,6 +64,9 @@ function buildExistingSlot(id: string): ClassSlot {
     courseLabel: "火曜10時コース",
     classBand: "初級",
     isClosed: false,
+    manualSlot: true,
+    weeklyCourseId: null,
+    courseEndDate: null,
     capacityLimit: 10,
     capacityCurrent: 0,
     capacityMakeupUsed: 0,
