@@ -125,6 +125,10 @@ export async function migrateWeeklyCourses(tx: Transaction, apply: boolean, now 
     const normal = (expired ? recent : run).filter(row => row.ordinary).reverse();
     const capacityLimit = usualValue(normal, "capacityLimit");
     const capacityCurrent = usualValue(normal, "capacityCurrent");
+    const overCapacityBy = capacityLimit !== undefined && capacityLimit >= 0 && capacityCurrent !== undefined
+      ? Math.max(0, capacityCurrent - capacityLimit) : 0;
+    const matchingPairs = normal.filter(row => row.capacityLimit === capacityLimit &&
+      row.capacityCurrent === capacityCurrent).length;
     const overlaps = existing.some(c => c.weekday === weekday && c.startTime === startTime && c.classBand === classBand);
     let decision = "weekly";
     if (rows.length === 1) decision = "single";
@@ -139,12 +143,11 @@ export async function migrateWeeklyCourses(tx: Transaction, apply: boolean, now 
     else if (run.length < 2 || (run.length === 2 && !active && !sameBatch(run[0], run[1]))) decision = "isolated";
     else if (new Set(run.map(row => row.day)).size !== run.length) decision = "conflict";
     else if (capacityLimit === undefined || capacityCurrent === undefined ||
-      capacityCurrent < 0 || capacityLimit < capacityCurrent ||
-      (expired && normal.filter(row => row.capacityLimit === capacityLimit &&
-        row.capacityCurrent === capacityCurrent).length < 2)) decision = "uncertain-capacity";
+      capacityLimit < 0 || capacityCurrent < 0 ||
+      ((expired || overCapacityBy > 0) && matchingPairs < 2)) decision = "uncertain-capacity";
     else if (expired) decision = "expired-weekly";
     const eligible = decision === "weekly" || decision === "expired-weekly";
-    return { identity, rows, run, normal, throughDate, future, capacityLimit, capacityCurrent, decision, eligible,
+    return { identity, rows, run, normal, throughDate, future, capacityLimit, capacityCurrent, overCapacityBy, decision, eligible,
       master: active ? "active" : matches.length ? "inactive" : "unmatched" };
   });
   const competing = new Map<string, number>();
@@ -163,6 +166,7 @@ export async function migrateWeeklyCourses(tx: Transaction, apply: boolean, now 
       ...identity, decision, master: candidate.master,
       first: run[0].day, throughDate, occurrences: run.length, future: future.length,
       ordinary: normal.length, capacityLimit, capacityCurrent,
+      overCapacityBy: candidate.overCapacityBy,
       exceptions: normal.filter(row => row.capacityCurrent !== capacityCurrent || row.capacityLimit !== capacityLimit).length,
     });
     if (!["weekly", "expired-weekly"].includes(decision) || capacityLimit === undefined || capacityCurrent === undefined) {

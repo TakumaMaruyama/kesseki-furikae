@@ -1,7 +1,9 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { createSchoolFixture, CHILD_A, CHILD_B, PASSWORD, type SchoolFixture } from "./fixture";
 import { attendanceSnapshot, noticeInput, transportSetup, selfSubmission } from "./transport-helpers";
-import { parseJstDateTime } from "../../shared/jst";
+import { addJstDays, formatJstDate, parseJstDate, parseJstDateTime } from "../../shared/jst";
+import { isOperatingDay } from "../../shared/operatingDays";
+import { buildCanonicalSlotId } from "../../shared/slotId";
 
 const test = base.extend<{}, { school: SchoolFixture }>({
   school: [async ({}, use) => {
@@ -690,4 +692,28 @@ test("管理者が定期コースの登録・人数変更・終了日と既存�
   await page.screenshot({ path: info.outputPath("weekly-course-end.png"), animations: "disabled", fullPage: true });
   await page.getByTestId("button-admin-logout").click();
   await expect(page.getByText("休館日・コース終了後の予約が1件あります")).toHaveCount(0);
+});
+
+test("管理者が移行前に定員超過を確認し、定員と在籍人数を保持して移行できる", async ({ page, school }) => {
+  const first = parseJstDate(school.dates.original);
+  const days = [0, 7, 14, 21].map(offset => formatJstDate(addJstDays(first, offset))).filter(isOperatingDay);
+  for (const day of days) {
+    await school.pool.query(`INSERT INTO class_slots(id,date,start_time,course_label,class_band,capacity_limit,capacity_current,lesson_start_date_time)
+      VALUES ($1,$2,'16:00','合成超過コース','初級',9,11,$3)`,
+      [buildCanonicalSlotId(day, "16:00", "初級"), parseJstDate(day).toISOString(), parseJstDateTime(day, "16:00").toISOString()]);
+  }
+  await page.goto(school.baseURL + "/admin?tab=slots");
+  await page.getByTestId("input-staff-login-id").fill("admin");
+  await page.getByTestId("input-admin-password").fill(PASSWORD);
+  await page.getByTestId("button-admin-login").click();
+  await page.getByText(/定期コース（0件）/).click();
+  await page.getByRole("button", { name: "既存枠の移行対象を確認" }).click();
+  await expect(page.getByText(/定員超過のコースが1件あります/)).toBeVisible();
+  await page.getByText(/判定結果と例外/).click();
+  await expect(page.getByText("（定員超過 2名）")).toBeVisible();
+  await noHorizontalOverflow(page);
+  await page.getByRole("button", { name: "対象の定期コースを一括移行" }).click();
+  await expect(page.getByText(/定員 9・在籍 11/)).toBeVisible();
+  await expect(page.getByText(/定期コース（1件）/)).toBeVisible();
+  await noHorizontalOverflow(page);
 });

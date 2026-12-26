@@ -24,7 +24,7 @@ type Preview = {
   groups: Array<{
     courseLabel: string; weekday: number; startTime: string; classBand: string;
     decision: string; throughDate: string; future: number; capacityLimit?: number;
-    capacityCurrent?: number; occurrences: number; exceptions: number;
+    capacityCurrent?: number; overCapacityBy: number; occurrences: number; exceptions: number;
   }>;
 };
 
@@ -89,6 +89,8 @@ export function WeeklyCourses({ showSchedules }: { showSchedules: boolean }) {
     },
     onError: (error: Error) => toast({ title: "保存できませんでした", description: error.message, variant: "destructive" }),
   });
+  const overCapacity = preview?.groups.filter(group =>
+    ["weekly", "expired-weekly"].includes(group.decision) && group.overCapacityBy > 0) ?? [];
   if (isError) return <p role="alert" className="mb-4 text-destructive">定期コースと予約の確認に失敗しました。再読み込みしてください。</p>;
   if (!data) return null;
   return (
@@ -125,6 +127,11 @@ export function WeeklyCourses({ showSchedules }: { showSchedules: boolean }) {
               {preview && (
                 <div className="mt-3 space-y-2 text-sm">
                   <p>定期コース {preview.migrated}件・対象枠 {preview.linked}件・要確認 {preview.unresolved}コース</p>
+                  {overCapacity.length > 0 && (
+                    <p className="font-medium text-amber-800">
+                      定員超過のコースが{overCapacity.length}件あります。定員・在籍人数を引き継ぎ、空きが出るまで保護者の振替予約は満席です。
+                    </p>
+                  )}
                   <details>
                     <summary className="cursor-pointer">判定結果と例外（{preview.groups.length}件）</summary>
                     <ul className="mt-1 max-h-64 space-y-2 overflow-y-auto">
@@ -132,7 +139,11 @@ export function WeeklyCourses({ showSchedules }: { showSchedules: boolean }) {
                         <li key={index} className="break-words border-t py-2">
                           {group.courseLabel}・{DAY_OF_WEEK_LABELS[group.weekday]} {group.startTime}・{group.classBand}　
                           {decisions[group.decision]}（{group.occurrences}枠・今後{group.future}枠・最終日 {group.throughDate}）
-                          {["weekly", "expired-weekly"].includes(group.decision) && <p>定員 {group.capacityLimit}・在籍 {group.capacityCurrent}・個別差 {group.exceptions}枠</p>}
+                          {["weekly", "expired-weekly"].includes(group.decision) && (
+                            <p>定員 {group.capacityLimit}・在籍 {group.capacityCurrent}・個別差 {group.exceptions}枠
+                              {group.overCapacityBy > 0 && <span className="font-medium text-amber-800">（定員超過 {group.overCapacityBy}名）</span>}
+                            </p>
+                          )}
                         </li>
                       ))}
                     </ul>

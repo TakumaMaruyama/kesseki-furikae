@@ -880,12 +880,14 @@ test("expired weekly courses: all-past legacy data is recoverable before DDL and
       [label, "日月火水木金土"[weekday] + "曜"]);
     const bands: ClassBand[] = index === 0 ? ["初級", "中級", "上級"] : ["初級", "中級"];
     for (const band of bands) {
+      const over = index === 0 && band !== "初級";
       let count = 0;
       for (let week = 0; count < 50; week++) {
         const date = shift(last, -week * 7);
-        if (!isOperatingDay(date) || week === 5) continue;
-        const limit = count === 0 ? 20 : 12;
-        await insertLegacy(date, label, count % 2 ? "16:00:00" : "16:00", limit, 8, count === 2, band);
+        if (!isOperatingDay(date) || (!over && week === 5)) continue;
+        const limit = over || count !== 0 ? 12 : 20;
+        const closed = over ? count >= (band === "中級" ? 5 : 6) : count === 2;
+        await insertLegacy(date, label, count % 2 ? "16:00:00" : "16:00", limit, over ? 14 : 8, closed, band);
         count++;
       }
     }
@@ -897,6 +899,8 @@ test("expired weekly courses: all-past legacy data is recoverable before DDL and
   assert.equal(preview.ready, false);
   assert.equal(preview.migrated, 11);
   assert.equal(preview.linked, 550);
+  assert.equal(preview.unresolved, 0);
+  assert.equal(preview.groups.filter((row: any) => row.overCapacityBy === 2).length, 2);
   assert.equal(preview.groups.filter((row: any) => row.decision === "expired-weekly").length, 11);
   assert.equal(preview.groups.filter((row: any) => row.decision === "single").length, 6);
   await school.pool.query(migration);
@@ -908,7 +912,8 @@ test("expired weekly courses: all-past legacy data is recoverable before DDL and
   assert.deepEqual(after.rows, before.rows);
   const newSlots = (await school.pool.query("SELECT * FROM class_slots WHERE id >= $1", [today])).rows;
   assert.ok(newSlots.length > 440);
-  assert.ok(newSlots.every(row => row.capacity_limit === 12 && row.capacity_current === 8
+  assert.ok(newSlots.every(row => row.capacity_limit === 12 &&
+    row.capacity_current === (row.course_label === "合成定期0" && row.class_band !== "初級" ? 14 : 8)
     && row.capacity_makeup_used === 0 && row.waitlist_count === 0 && isOperatingDay(row.id.slice(0, 10))));
   assert.equal((await school.migrate("--apply")).migrated, 0);
   assert.equal((await admin.get(weeklyUrl)).body.schedules.length, 11);
@@ -1044,4 +1049,79 @@ test("weekly migration: uncertain capacity and duplicate legacy rows block compe
   await school.pool.query("UPDATE courses SET is_active=false WHERE name LIKE '期限切れ%'");
   assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.migrated, 2);
   assert.deepEqual((await admin.get(weeklyUrl)).body.schedules.map((course: any) => course.courseLabel), ["人数不明", "重複"]);
+});
+
+test("over-capacity migration preserves the roster and opens one seat only after the third absence", async () => {
+  const admin = await weeklyAdmin();
+  const today = school.dates.original;
+  await school.setClock(parseJstDateTime(today, "08:00").toISOString());
+  const weekday = "日月火水木金土"[getJstDayOfWeek(parseJstDate(today))];
+  await school.pool.query("INSERT INTO courses(name,day_of_week,start_time) VALUES ('合成超過',$1,'16:00:00')", [weekday]);
+  const history = [7, 14, 21, 28, 35].map(days => shift(today, -days)).filter(isOperatingDay);
+  for (const day of history) await insertLegacy(day, "合成超過", "16:00", 9, 11);
+  const old = await school.pool.query("SELECT id,capacity_limit,capacity_current,capacity_makeup_used FROM class_slots WHERE course_label='合成超過' ORDER BY id");
+  const preview = (await admin.get(weeklyUrl + "/preview")).body;
+  const group = preview.groups.find((row: any) => row.courseLabel === "合成超過");
+  assert.equal(group.decision, "expired-weekly");
+  assert.equal(group.overCapacityBy, 2);
+  const applied = await admin.post(weeklyUrl + "/migrate", { apply: true });
+  assert.equal(applied.body.migrated, 1);
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.migrated, 0);
+  const preserved = await school.pool.query("SELECT id,capacity_limit,capacity_current,capacity_makeup_used FROM class_slots WHERE course_label='合成超過' AND id < $1 ORDER BY id", [today]);
+  assert.deepEqual(preserved.rows, old.rows);
+  const generated = (await school.pool.query("SELECT * FROM class_slots WHERE course_label='合成超過' AND id >= $1 ORDER BY id", [today])).rows;
+  assert.ok(generated.length > 40);
+  assert.ok(generated.every(row => row.capacity_limit === 9 && row.capacity_current === 11 && row.capacity_makeup_used === 0));
+  const target = generated[0].id;
+  assert.equal(target, buildCanonicalSlotId(today, "16:00", "初級"));
+  const receipt = await school.absence();
+  const familyInput = await family(2);
+  familyInput.items[1].toSlotId = target;
+  for (const count of [0, 1, 2, 3]) {
+    if (count > 0) {
+      await school.absence("ごうせいれんしゅう" + "あいう"[count - 1], { originalSlotId: target });
+    }
+    const choices = (await school.api("/api/search-slots", school.input())).body;
+    const choice = choices.find((row: any) => row.slotId === target);
+    assert.equal(choice.remainingSlots, count === 3 ? 1 : 0);
+    assert.equal(choice.statusCode, count === 3 ? "△" : "×");
+    if (count < 3) {
+      assert.equal((await school.api("/api/book", school.booking(receipt.absenceId, CHILD_A, target))).body.code, "BOOK_SLOT_FULL");
+      assert.equal((await school.api("/api/book-batch", familyInput)).body.code, "BOOK_SLOT_FULL");
+      await assertOccupiedSeats(school.ids.later, 0);
+      await assertOccupiedSeats(target, 0);
+      assert.equal(await absenceState(receipt.absenceId), "PENDING");
+    }
+  }
+  assert.equal((await school.api("/api/book", school.booking(receipt.absenceId, CHILD_A, target))).status, 200);
+  await assertOccupiedSeats(target, 1);
+  assert.equal((await slot(generated[1].id)).capacity_current, 11);
+});
+
+test("over-capacity migration requires a repeated ordinary pair even for a future course", async () => {
+  const admin = await weeklyAdmin();
+  await school.setClock(parseJstDateTime("2030-02-26", "08:00").toISOString());
+  const days = ["2030-03-05", "2030-03-12", "2030-03-19"];
+  const cases = [
+    { label: "合成反復", time: "15:00", values: [[8, 10], [8, 10], [13, 10]], decision: "weekly" },
+    { label: "合成単回", time: "16:00", values: [[8, 10], [8, 10], [8, 10]], decision: "uncertain-capacity" },
+    { label: "合成別値", time: "17:00", values: [[8, 10], [8, 11], [9, 10]], decision: "uncertain-capacity" },
+    { label: "合成負数", time: "18:00", values: [[-1, 2], [-1, 2], [-1, 2]], decision: "uncertain-capacity" },
+    { label: "合成負人数", time: "19:00", values: [[8, -1], [8, -1], [8, -1]], decision: "uncertain-capacity" },
+  ];
+  for (const { label, time, values } of cases) {
+    for (const [i, day] of days.entries()) {
+      await insertLegacy(day, label, time, values[i][0], values[i][1], label === "合成単回" && i === 0);
+    }
+  }
+  await school.absence(CHILD_A, { absentDateISO: days[1], originalSlotId: buildCanonicalSlotId(days[1], "16:00", "初級") });
+  const preview = (await admin.get(weeklyUrl + "/preview")).body;
+  for (const { label, decision } of cases) {
+    assert.equal(preview.groups.find((row: any) => row.courseLabel === label).decision, decision);
+  }
+  assert.equal(preview.migrated, 1);
+  assert.equal(preview.unresolved, 4);
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.migrated, 1);
+  assert.equal((await admin.get(weeklyUrl)).body.schedules[0].capacityCurrent, 10);
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.migrated, 0);
 });
