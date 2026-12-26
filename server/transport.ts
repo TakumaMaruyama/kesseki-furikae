@@ -7,6 +7,7 @@ import { db } from "./db";
 import { absences, classSlots, courses, requests, transportNotices, transportProfiles } from "@shared/schema";
 import { addJstDays, formatJstDate, getJstDayOfWeek, parseJstDate } from "@shared/jst";
 import { transportDateSchema, transportNoticeSchema, transportProfileSchema, transportSubmissionSchema } from "@shared/transport";
+import { isSlotOpen } from "@shared/operatingDays";
 import { getCanonicalSlotStartDateTime } from "@shared/slotDateTime";
 
 type Store = Pick<typeof db, "select" | "insert" | "update">;
@@ -42,8 +43,9 @@ async function submittedSlots(profile: Profile, day: string, store: Store = db) 
 const lessonKey = (slot: Lesson) => JSON.stringify([slot.startTime, slot.courseLabel, getCanonicalSlotStartDateTime(slot).toISOString()]);
 async function lessonsOnDate(day: string, store: Store = db) {
   const start = parseJstDate(day);
-  return store.select().from(classSlots).where(and(gte(classSlots.date, start), lt(classSlots.date, addJstDays(start, 1)), eq(classSlots.isClosed, false)))
+  const slots = await store.select().from(classSlots).where(and(gte(classSlots.date, start), lt(classSlots.date, addJstDays(start, 1)), eq(classSlots.isClosed, false)))
     .orderBy(asc(classSlots.startTime), asc(classSlots.courseLabel), asc(classSlots.id));
+  return slots.filter(isSlotOpen);
 }
 function groupLessons(slots: Lesson[]) {
   const groups = new Map<string, Lesson[]>();
@@ -101,7 +103,7 @@ async function eligibility(profile: Profile, day: string, store: Store = db) {
     // Names supplied on a public form are not proof of household identity.
     // Never reveal absence, booking, roster or other notice data through this path.
     const slots = await submittedSlots(profile, day, store);
-    const slot = slots.find(item => !item.isClosed);
+    const slot = slots.find(isSlotOpen);
     return slot
       ? { eligible: true, reason: null, lessonTime: slot.startTime, lessonLabel: slot.courseLabel }
       : denied("選択したレッスンは休講、または予定が変更されています。スクールへ確認してください。");
@@ -131,7 +133,7 @@ async function eligibility(profile: Profile, day: string, store: Store = db) {
     gte(classSlots.date, start), lt(classSlots.date, end),
     eq(classSlots.startTime, course.startTime), eq(classSlots.classBand, profile.classBand),
   ));
-  if (slots.length !== 1 || slots[0].isClosed) return denied("この日のレッスンは休講、または予定が未登録です。");
+  if (slots.length !== 1 || !isSlotOpen(slots[0])) return denied("この日のレッスンは休講、または予定が未登録です。");
   const reports = await store.select().from(absences).where(and(
     gte(absences.absentDate, start), lt(absences.absentDate, end),
     eq(absences.declaredClassBand, profile.classBand),
@@ -220,8 +222,8 @@ export function registerTransportRoutes(app: Express, requireAdmin: RequestHandl
       };
       const [previous] = await tx.select().from(transportProfiles).where(eq(transportProfiles.codeHash, codeHash)).for("update");
       if (previous) return reuse(previous);
-      const [slot] = await tx.select().from(classSlots).where(eq(classSlots.id, data.slotId));
-      if (!slot || formatJstDate(slot.date) !== data.serviceDate || slot.isClosed) {
+      const [slot] = await tx.select().from(classSlots).where(eq(classSlots.id, data.slotId)).for("update");
+      if (!slot || formatJstDate(slot.date) !== data.serviceDate || !isSlotOpen(slot)) {
         fail(400, "選択したレッスンは休講、または予定が変更されています。スクールへ確認してください。");
       }
       if (data.classBand && data.classBand !== slot.classBand) fail(400, "選択したレッスンを確認してください。");

@@ -154,6 +154,31 @@ export const globalSettings = pgTable("global_settings", {
 
 export type GlobalSettings = typeof globalSettings.$inferSelect;
 
+// One schedule per weekday/time/band. The cursor advances even on closed days
+// and survives deletion of individual slots, including the very last one.
+export const weeklyCourses = pgTable("weekly_courses", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  courseLabel: varchar("course_label").notNull(),
+  weekday: integer("weekday").notNull(),
+  startTime: varchar("start_time").notNull(),
+  classBand: varchar("class_band").notNull(),
+  capacityLimit: integer("capacity_limit").notNull(),
+  capacityCurrent: integer("capacity_current").notNull(),
+  startDate: date("start_date").notNull(),
+  throughDate: date("through_date").notNull(),
+  endDate: date("end_date"),
+}, (table) => [
+  uniqueIndex("UQ_weekly_courses_schedule").on(table.weekday, table.startTime, table.classBand),
+  check("weekly_course_weekday", sql`${table.weekday} between 0 and 6 and ${table.weekday} <> 4`),
+  check("weekly_course_capacity", sql`${table.capacityLimit} >= 0 and ${table.capacityCurrent} >= 0`),
+]);
+export type WeeklyCourse = typeof weeklyCourses.$inferSelect;
+
+export const weeklyCourseMigration = pgTable("weekly_course_migration", {
+  id: integer("id").primaryKey(),
+  appliedAt: timestamp("applied_at").notNull().defaultNow(),
+});
+
 // Class slots
 export const classSlots = pgTable("class_slots", {
   id: varchar("id").primaryKey(),
@@ -162,6 +187,11 @@ export const classSlots = pgTable("class_slots", {
   courseLabel: varchar("course_label").notNull(),
   classBand: varchar("class_band").notNull(),
   isClosed: boolean("is_closed").notNull().default(false),
+  manualSlot: boolean("manual_slot").notNull().default(false),
+  weeklyCourseId: varchar("weekly_course_id").references(() => weeklyCourses.id),
+  // Updated with the schedule in one transaction. Booking checks this value
+  // under the existing slot row lock, independently of closure events.
+  courseEndDate: date("course_end_date"),
   capacityLimit: integer("capacity_limit").notNull(),
   capacityCurrent: integer("capacity_current").notNull(),
   capacityMakeupUsed: integer("capacity_makeup_used").notNull().default(0),
@@ -171,6 +201,7 @@ export const classSlots = pgTable("class_slots", {
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 }, (table) => [
+  index("IDX_class_slots_weekly_course").on(table.weeklyCourseId),
   index("IDX_class_slots_date").on(table.date),
   index("IDX_class_slots_class_band").on(table.classBand),
 ]);
@@ -182,6 +213,7 @@ export const insertClassSlotSchema = createInsertSchema(classSlots).omit({
 export type InsertClassSlot = z.infer<typeof insertClassSlotSchema>;
 export type ClassSlot = typeof classSlots.$inferSelect;
 export type ClassSlotWithTrialParticipantCount = ClassSlot & {
+  weeklyCapacity?: { capacityLimit: number; capacityCurrent: number };
   trialParticipantCount: number;
 };
 
@@ -571,28 +603,43 @@ export const updateSlotCapacityRequestSchema = z.object({
   capacityMakeupUsed: z.number().optional(),
 });
 
+export const lessonDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
+  const parsed = new Date(value);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}, "日付を正しく指定してください");
+const lessonTimeSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(?::00)?$/, "開始時刻を正しく指定してください");
+const slotCapacitySchema = z.number().int().min(0).max(2147483647);
+
 export const createSlotRequestSchema = z.object({
-  date: z.string(),
-  startTime: z.string(),
-  courseLabel: z.string().min(1, "コース名を入力してください"),
+  date: lessonDateSchema,
+  startTime: lessonTimeSchema,
+  courseLabel: z.string().trim().min(1, "コース名を入力してください"),
   classBands: z.array(z.enum(["初級", "中級", "上級"])).min(1, "少なくとも1つのクラス帯を選択してください"),
   classBandCapacities: z.record(z.object({
-    capacityLimit: z.number().min(0),
-    capacityCurrent: z.number().min(0),
+    capacityLimit: slotCapacitySchema,
+    capacityCurrent: slotCapacitySchema,
   })),
+  autoExtend: z.boolean().optional(),
   isRecurring: z.boolean().optional(),
-  recurringWeeks: z.number().min(1).max(MAX_RECURRING_SLOT_WEEKS).optional(),
+  recurringWeeks: z.number().int().min(1).max(MAX_RECURRING_SLOT_WEEKS).optional(),
+}).refine(data => !data.autoExtend || (!data.isRecurring && !data.recurringWeeks), "作成期間を選び直してください")
+  .refine(data => !data.isRecurring || data.recurringWeeks !== undefined, "週数を指定してください")
+  .refine(data => new Set(data.classBands).size === data.classBands.length, "同じクラス帯が重複しています");
+
+export const weeklyCourseEndSchema = z.object({
+  endDate: lessonDateSchema.nullable(),
 });
 
 export const updateSlotRequestSchema = z.object({
   id: z.string(),
-  date: z.string().optional(),
-  startTime: z.string().optional(),
-  courseLabel: z.string().optional(),
+  date: lessonDateSchema.optional(),
+  startTime: lessonTimeSchema.optional(),
+  courseLabel: z.string().trim().min(1).optional(),
   classBand: z.enum(["初級", "中級", "上級"]).optional(),
-  capacityLimit: z.number().optional(),
-  capacityCurrent: z.number().optional(),
+  capacityLimit: slotCapacitySchema.optional(),
+  capacityCurrent: slotCapacitySchema.optional(),
   applyToFuture: z.boolean().optional(),
+  capacityCurrentIsRoster: z.boolean().optional(),
 });
 
 export const deleteSlotRequestSchema = z.object({

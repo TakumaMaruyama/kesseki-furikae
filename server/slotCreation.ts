@@ -1,5 +1,5 @@
-import { addDays } from "date-fns";
-import { formatJstDate, parseJstDate, parseJstDateTime } from "@shared/jst";
+import { isOperatingDay } from "@shared/operatingDays";
+import { addJstDays, formatJstDate, parseJstDate, parseJstDateTime } from "@shared/jst";
 import type { ClassSlot, InsertClassSlot } from "@shared/schema";
 import { buildCanonicalSlotId, type ClassBand } from "@shared/slotId";
 
@@ -40,6 +40,7 @@ export async function createClassSlots(
     dateStr: string,
     classBand: ClassBand,
   ) => {
+    if (!isOperatingDay(dateStr)) return;
     const dateTime = parseJstDateTime(dateStr, data.startTime);
     const slotId = buildCanonicalSlotId(dateStr, data.startTime, classBand);
 
@@ -75,7 +76,7 @@ export async function createClassSlots(
     const startDate = parseJstDate(data.date);
 
     for (let week = 0; week < data.recurringWeeks; week++) {
-      const currentDate = addDays(startDate, week * 7);
+      const currentDate = addJstDays(startDate, week * 7);
       const dateStr = formatJstDate(currentDate);
 
       for (const classBand of data.classBands) {

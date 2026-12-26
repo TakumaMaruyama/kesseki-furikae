@@ -1,7 +1,9 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { createSchoolFixture, CHILD_A, CHILD_B, PASSWORD, type SchoolFixture } from "./fixture";
 import { attendanceSnapshot, noticeInput, transportSetup, selfSubmission } from "./transport-helpers";
-import { parseJstDateTime } from "../../shared/jst";
+import { addJstDays, formatJstDate, parseJstDate, parseJstDateTime } from "../../shared/jst";
+import { isOperatingDay } from "../../shared/operatingDays";
+import { buildCanonicalSlotId } from "../../shared/slotId";
 
 const test = base.extend<{}, { school: SchoolFixture }>({
   school: [async ({}, use) => {
@@ -644,5 +646,74 @@ test("きょうだい振替：異なるクラスの10:00と10:00:00を同じ時�
   await expect(page.getByLabel(CHILD_B)).toHaveValue("mixed-00");
   await page.getByRole("button", { name: "2人分をまとめて予約する" }).click();
   await expect(page.getByText("振替予約が成立しました")).toBeVisible();
+  await noHorizontalOverflow(page);
+});
+
+test("管理者が定期コースの登録・人数変更・終了日と既存予約を確認できる", async ({ page, school }, info) => {
+  await page.goto(school.baseURL + "/admin?tab=slots");
+  await page.getByTestId("input-staff-login-id").fill("admin");
+  await page.getByTestId("input-admin-password").fill(PASSWORD);
+  await page.getByTestId("button-admin-login").click();
+  await page.getByText(/定期コース（0件）/).click();
+  await page.getByRole("button", { name: "既存枠の移行対象を確認" }).click();
+  await expect(page.getByText(/定期コース 0件・対象枠/)).toBeVisible();
+  await page.getByRole("button", { name: "対象の定期コースを一括移行" }).click();
+  await expect(page.getByRole("button", { name: "既存枠の移行対象を確認" })).toHaveCount(0);
+  await page.getByTestId("button-create-slot").click();
+  await expect(page.getByTestId("select-slot-mode")).toContainText("毎週・終了なし");
+  await page.getByTestId("select-slot-mode").click();
+  await page.getByRole("option", { name: "毎週・期間指定" }).click();
+  await expect(page.getByTestId("input-recurring-weeks")).toHaveValue("52");
+  await page.getByTestId("select-slot-mode").click();
+  await page.getByRole("option", { name: "この日だけ" }).click();
+  await expect(page.getByTestId("input-recurring-weeks")).toHaveCount(0);
+  await page.getByTestId("select-slot-mode").click();
+  await page.getByRole("option", { name: "毎週・終了なし" }).click();
+  await page.getByTestId("input-slot-date").fill(school.dates.makeup);
+  await page.getByTestId("input-slot-time").fill("16:00");
+  await page.getByTestId("input-slot-courselabel").fill("回帰定期コース");
+  await page.getByTestId("checkbox-band-初級").check();
+  await page.getByTestId("input-初級-capacitycurrent").fill("5");
+  await page.getByTestId("button-save-slot").click();
+  await expect(page.getByText(/定期コース（1件）/)).toBeVisible();
+  const slots = (await school.pool.query("SELECT id,weekly_course_id FROM class_slots WHERE course_label='回帰定期コース' ORDER BY date")).rows;
+  await page.getByTestId("button-edit-slot-" + slots[0].id).click();
+  await page.getByTestId("checkbox-apply-to-future").check();
+  await page.getByTestId("input-初級-capacitycurrent").fill("6");
+  await page.getByTestId("button-save-slot").click();
+  await expect(page.getByText(/定員 10・在籍 6/)).toBeVisible();
+  const receipt = await school.absence();
+  expect((await school.api("/api/book", school.booking(receipt.absenceId, CHILD_A, slots[1].id))).status).toBe(200);
+  await page.getByTestId("course-end-" + slots[0].weekly_course_id).fill(school.dates.makeup);
+  await page.getByRole("button", { name: "終了日を保存" }).click();
+  await expect(page.getByText("休館日・コース終了後の予約が1件あります")).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: CHILD_A })).toContainText("終了後");
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: info.outputPath("weekly-course-end.png"), animations: "disabled", fullPage: true });
+  await page.getByTestId("button-admin-logout").click();
+  await expect(page.getByText("休館日・コース終了後の予約が1件あります")).toHaveCount(0);
+});
+
+test("管理者が移行前に定員超過を確認し、定員と在籍人数を保持して移行できる", async ({ page, school }) => {
+  const first = parseJstDate(school.dates.original);
+  const days = [0, 7, 14, 21].map(offset => formatJstDate(addJstDays(first, offset))).filter(isOperatingDay);
+  for (const day of days) {
+    await school.pool.query(`INSERT INTO class_slots(id,date,start_time,course_label,class_band,capacity_limit,capacity_current,lesson_start_date_time)
+      VALUES ($1,$2,'16:00','合成超過コース','初級',9,11,$3)`,
+      [buildCanonicalSlotId(day, "16:00", "初級"), parseJstDate(day).toISOString(), parseJstDateTime(day, "16:00").toISOString()]);
+  }
+  await page.goto(school.baseURL + "/admin?tab=slots");
+  await page.getByTestId("input-staff-login-id").fill("admin");
+  await page.getByTestId("input-admin-password").fill(PASSWORD);
+  await page.getByTestId("button-admin-login").click();
+  await page.getByText(/定期コース（0件）/).click();
+  await page.getByRole("button", { name: "既存枠の移行対象を確認" }).click();
+  await expect(page.getByText(/定員超過のコースが1件あります/)).toBeVisible();
+  await page.getByText(/判定結果と例外/).click();
+  await expect(page.getByText("（定員超過 2名）")).toBeVisible();
+  await noHorizontalOverflow(page);
+  await page.getByRole("button", { name: "対象の定期コースを一括移行" }).click();
+  await expect(page.getByText(/定員 9・在籍 11/)).toBeVisible();
+  await expect(page.getByText(/定期コース（1件）/)).toBeVisible();
   await noHorizontalOverflow(page);
 });

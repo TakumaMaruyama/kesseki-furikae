@@ -61,6 +61,7 @@ interface DailyStatusData {
 }
 
 interface DailyLessonItem {
+    acceptsParticipants: boolean;
     id: string;
     startTime: string;
     courseLabel: string;
@@ -216,7 +217,7 @@ export function DailyStatusView() {
         },
     });
 
-    const { data: dailyLessons = [] } = useQuery<DailyLessonItem[]>({
+    const { data: allLessons = [] } = useQuery<DailyLessonItem[]>({
         queryKey: ["/api/admin/daily-lessons", dateStr],
         queryFn: async () => apiRequest("GET", `/api/admin/daily-lessons?date=${dateStr}`),
     });
@@ -337,6 +338,7 @@ export function DailyStatusView() {
         onError: (error: any) => toast({ title: "削除エラー", description: error.message || "新規入会者の削除に失敗しました。", variant: "destructive" }),
     });
 
+    const dailyLessons = allLessons.filter(lesson => lesson.acceptsParticipants);
     const hasLessonOptions = dailyLessons.length > 0;
     const hasCourseOptions = courses.length > 0;
     const dailyNewEnrollees = data?.newEnrollees ?? [];

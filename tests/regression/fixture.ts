@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { fork, type ChildProcess } from "node:child_process";
+import { execFile, fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { once } from "node:events";
 import EmbeddedPostgres from "embedded-postgres";
 import { build } from "esbuild";
@@ -13,6 +14,7 @@ import bcrypt from "bcryptjs";
 import pg from "pg";
 import * as schema from "../../shared/schema";
 import { addJstDays, formatJstDate, parseJstDate, parseJstDateTime } from "../../shared/jst";
+import { isOperatingDay } from "../../shared/operatingDays";
 import { buildCanonicalSlotId } from "../../shared/slotId";
 import { cleanEnvironment } from "./environment.mjs";
 
@@ -86,18 +88,31 @@ export async function createSchoolFixture(ui = false) {
     assert.equal(owned.rows[0].port, port);
     // Derive the empty test database from the checked-in schema, not a production snapshot.
     const desired = generateDrizzleJson(schema);
-    const { transportProfiles, transportNotices, ...beforeTransport } = schema;
-    for (const statement of await generateMigration(generateDrizzleJson({}), generateDrizzleJson(beforeTransport))) {
+    const { transportProfiles, transportNotices, weeklyCourses, weeklyCourseMigration, ...beforeTransport } = schema;
+    // Generate the old class_slots shape without the new schedule link.
+    const previous = generateDrizzleJson(beforeTransport);
+    const slotsTable = previous.tables["public.class_slots"];
+    for (const column of ["weekly_course_id", "course_end_date", "manual_slot"]) delete slotsTable.columns[column];
+    delete slotsTable.indexes.IDX_class_slots_weekly_course;
+    slotsTable.foreignKeys = {};
+    for (const statement of await generateMigration(generateDrizzleJson({}), previous)) {
       await pool.query(statement);
     }
     // Exercise the deliverable migration against the previous schema, only after ownership checks above.
     await pool.query(await readFile(path.join(ROOT, "db/local-migrations/20261002_transport.sql"), "utf8"));
+    const migration = await readFile(path.join(ROOT, "db/local-migrations/20261226_weekly_courses.sql"), "utf8");
+    await pool.query(migration);
     const tableNames = Object.values(desired.tables).map((table: any) => `"${table.name.replaceAll('"', '""')}"`);
     const passwordHash = await bcrypt.hash(PASSWORD, 4);
+    // Keep consecutive days for the booking-window boundary tests.
+    let first = addJstDays(new Date(), 7);
+    while (![0, 1, 2].every(offset => isOperatingDay(formatJstDate(addJstDays(first, offset))))) {
+      first = addJstDays(first, 1);
+    }
     const dates = {
-      original: formatJstDate(addJstDays(new Date(), 7)),
-      makeup: formatJstDate(addJstDays(new Date(), 8)),
-      later: formatJstDate(addJstDays(new Date(), 9)),
+      original: formatJstDate(first),
+      makeup: formatJstDate(addJstDays(first, 1)),
+      later: formatJstDate(addJstDays(first, 2)),
       past: formatJstDate(addJstDays(new Date(), -1)),
     };
     const receiptTokens = new Map<string, string>();
@@ -168,6 +183,12 @@ export async function createSchoolFixture(ui = false) {
     });
     return {
       baseURL, pool, dates, ids, reset, dispose, api, input, setClock,
+      async migrate(mode: "--preview" | "--apply") {
+        const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "scripts/migrate-weekly-courses.ts", mode], {
+          cwd: ROOT, env: { ...cleanEnvironment(), DATABASE_URL: databaseUrl }, timeout: 20_000,
+        });
+        return JSON.parse(stdout);
+      },
       async absence(childName = CHILD_A, overrides = {}) {
         const result = await api("/api/absences", { ...input(childName), reportType: "ABSENCE", ...overrides });
         assert.equal(result.status, 200, JSON.stringify(result.body));
