@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { addJstDays, formatJstDate, getJstDayOfWeek, parseJstDate, parseJstDateTime } from "../../shared/jst";
 import { isOperatingDay } from "../../shared/operatingDays";
-import { buildCanonicalSlotId } from "../../shared/slotId";
+import { buildCanonicalSlotId, type ClassBand } from "../../shared/slotId";
 import { randomUUID } from "node:crypto";
 import { after, before, beforeEach, test } from "node:test";
 import { createSchoolFixture, CHILD_A, CHILD_B, PASSWORD, type SchoolFixture } from "./fixture";
@@ -618,11 +618,11 @@ function courseInput(date = school.dates.makeup, courseLabel = "合成定期", s
     classBandCapacities: { 初級: { capacityLimit: 12, capacityCurrent: 8 } } };
 }
 
-async function insertLegacy(day: string, label: string, time: string, limit = 12, current = 8, closed = false) {
-  const id = buildCanonicalSlotId(day, time, "初級");
+async function insertLegacy(day: string, label: string, time: string, limit = 12, current = 8, closed = false, band: ClassBand = "初級") {
+  const id = buildCanonicalSlotId(day, time, band);
   await school.pool.query(`INSERT INTO class_slots(id,date,start_time,course_label,class_band,capacity_limit,capacity_current,
-    lesson_start_date_time,is_closed,capacity_makeup_used,waitlist_count) VALUES ($1,$2,$3,$4,'初級',$5,$6,$7,$8,2,1)`,
-    [id, parseJstDate(day).toISOString(), time, label, limit, current, parseJstDateTime(day, time).toISOString(), closed]);
+    lesson_start_date_time,is_closed,capacity_makeup_used,waitlist_count) VALUES ($1,$2,$3,$4,$9,$5,$6,$7,$8,2,1)`,
+    [id, parseJstDate(day).toISOString(), time, label, limit, current, parseJstDateTime(day, time).toISOString(), closed, band]);
   return id;
 }
 
@@ -858,4 +858,190 @@ test("concurrent registration preserves legacy slot identities and moved-away al
   const slots = await school.pool.query("SELECT id,weekly_course_id FROM class_slots WHERE id IN ($1,$2,'legacy-time')", [original, alias]);
   assert.deepEqual(slots.rows, [{ id: "legacy-time", weekly_course_id: null }]);
   assert.equal((await admin.get(weeklyUrl)).body.schedules.length, 1);
+});
+
+test("expired weekly courses: all-past legacy data is recoverable before DDL and after one bulk apply", async () => {
+  const migration = await readFile(new URL("../../db/local-migrations/20261226_weekly_courses.sql", import.meta.url), "utf8");
+  const rollback = await readFile(new URL("../../db/local-migrations/20261226_weekly_courses.rollback.sql", import.meta.url), "utf8");
+  await school.pool.query("DELETE FROM class_slots");
+  await school.pool.query(rollback);
+  const today = formatJstDate(new Date());
+  const dates = new Map<number, string>();
+  for (let offset = 5; offset <= 21; offset++) {
+    const day = shift(today, -offset);
+    const weekday = getJstDayOfWeek(parseJstDate(day));
+    if (isOperatingDay(day) && !dates.has(weekday)) dates.set(weekday, day);
+  }
+  const recent = Array.from(dates.entries()).slice(0, 5);
+  assert.equal(recent.length, 5);
+  for (const [index, [weekday, last]] of recent.entries()) {
+    const label = "合成定期" + index;
+    await school.pool.query("INSERT INTO courses(name,day_of_week,start_time) VALUES ($1,$2,'16:00:00')",
+      [label, "日月火水木金土"[weekday] + "曜"]);
+    const bands: ClassBand[] = index === 0 ? ["初級", "中級", "上級"] : ["初級", "中級"];
+    for (const band of bands) {
+      let count = 0;
+      for (let week = 0; count < 50; week++) {
+        const date = shift(last, -week * 7);
+        if (!isOperatingDay(date) || week === 5) continue;
+        const limit = count === 0 ? 20 : 12;
+        await insertLegacy(date, label, count % 2 ? "16:00:00" : "16:00", limit, 8, count === 2, band);
+        count++;
+      }
+    }
+  }
+  for (let i = 0; i < 6; i++) await insertLegacy(shift(today, -90 - i), "合成単発" + i, "18:00");
+  const before = await school.pool.query("SELECT id,capacity_limit,capacity_current,is_closed FROM class_slots ORDER BY id");
+  assert.equal(before.rowCount, 556);
+  const preview = await school.migrate("--preview");
+  assert.equal(preview.ready, false);
+  assert.equal(preview.migrated, 11);
+  assert.equal(preview.linked, 550);
+  assert.equal(preview.groups.filter((row: any) => row.decision === "expired-weekly").length, 11);
+  assert.equal(preview.groups.filter((row: any) => row.decision === "single").length, 6);
+  await school.pool.query(migration);
+  const admin = await weeklyAdmin();
+  const result = await admin.post(weeklyUrl + "/migrate", { apply: true });
+  assert.equal(result.body.migrated, 11);
+  assert.equal(result.body.unresolved, 0);
+  const after = await school.pool.query("SELECT id,capacity_limit,capacity_current,is_closed FROM class_slots WHERE id < $1 ORDER BY id", [today]);
+  assert.deepEqual(after.rows, before.rows);
+  const newSlots = (await school.pool.query("SELECT * FROM class_slots WHERE id >= $1", [today])).rows;
+  assert.ok(newSlots.length > 440);
+  assert.ok(newSlots.every(row => row.capacity_limit === 12 && row.capacity_current === 8
+    && row.capacity_makeup_used === 0 && row.waitlist_count === 0 && isOperatingDay(row.id.slice(0, 10))));
+  assert.equal((await school.migrate("--apply")).migrated, 0);
+  assert.equal((await admin.get(weeklyUrl)).body.schedules.length, 11);
+});
+
+test("expired weekly courses: JST cutoff and exact lesson start are inclusive, without touching older gaps", async () => {
+  const admin = await weeklyAdmin();
+  const today = "2030-02-26";
+  await school.setClock(parseJstDateTime(today, "16:00").toISOString());
+  const last = shift(today, -28);
+  for (const [index, time] of ["16:00", "17:00", "18:00"].entries()) {
+    const day = index === 2 ? shift(today, -29) : last;
+    const label = "境界" + index;
+    const weekday = "日月火水木金土"[getJstDayOfWeek(parseJstDate(day))];
+    await school.pool.query("INSERT INTO courses(name,day_of_week,start_time) VALUES ($1,$2,$3)", [label, weekday, time]);
+    for (const offset of [0, 7, 14]) await insertLegacy(shift(day, -offset), label, time);
+  }
+  const preview = (await admin.get(weeklyUrl + "/preview")).body;
+  assert.equal(preview.migrated, 2);
+  assert.equal(preview.groups.find((row: any) => row.courseLabel === "境界2").decision, "stale");
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.unresolved, 1);
+  const dates = (await school.pool.query("SELECT id FROM class_slots WHERE course_label LIKE '境界%' AND id > $1 ORDER BY id", [last + "_zz"])).rows;
+  assert.equal(dates[0].id, buildCanonicalSlotId(today, "17:00", "初級"));
+  assert.ok(!dates.some(row => row.id.startsWith(today + "_16:00")));
+  assert.equal((await admin.get(weeklyUrl)).body.unresolved, 3);
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.migrated, 0);
+});
+
+test("expired weekly courses: conflicting, insufficient and stopped histories stay out of automatic extension", async () => {
+  const admin = await weeklyAdmin();
+  const today = "2030-02-26";
+  await school.setClock(parseJstDateTime(today, "16:00").toISOString());
+  await school.pool.query("DELETE FROM class_slots");
+  const week = ["2030-02-19", "2030-02-12", "2030-02-05"];
+  const history = async (name: string, time: string, days: string[], active: boolean | null, closed = false) => {
+    if (active !== null) {
+      const weekday = "日月火水木金土"[getJstDayOfWeek(parseJstDate(days[0]))];
+      await school.pool.query("INSERT INTO courses(name,day_of_week,start_time,is_active) VALUES ($1,$2,$3,$4)", [name, weekday, time, active]);
+    }
+    for (const day of days) await insertLegacy(day, name, time, 12, 8, closed);
+  };
+  await history("旧名", "12:00", week, true);
+  await history("別名", "12:00:00", week.map(day => shift(day, -21)), true);
+  await history("停止", "13:00", week, false);
+  await history("未一致", "14:00", week, null);
+  await history("不足", "15:00", week.slice(0, 2), true);
+  await history("休講", "16:00", week, true, true);
+  await history("木曜", "17:00", week.map(day => shift(day, 2)), true);
+  await history("単発", "18:00", week.slice(0, 1), true);
+  await admin.post("/api/admin/create-slot", { ...courseInput(week[2], "期間指定", "19:00"),
+    autoExtend: false, isRecurring: true, recurringWeeks: 3 });
+  const preview = (await admin.get(weeklyUrl + "/preview")).body;
+  assert.equal(preview.migrated, 0);
+  assert.deepEqual(Object.fromEntries(preview.groups
+    .map((row: any) => [row.courseLabel, row.decision])), {
+    旧名: "conflict", 別名: "conflict", 停止: "inactive", 未一致: "unmatched",
+    不足: "insufficient-history", 休講: "uncertain-capacity", 木曜: "closed-weekday", 単発: "single",
+  });
+  const applied = await admin.post(weeklyUrl + "/migrate", { apply: true });
+  assert.equal(applied.body.unresolved, 5);
+  const pending = (await admin.get(weeklyUrl + "/preview")).body;
+  assert.equal(pending.groups.length, 5);
+  assert.equal((await admin.get(weeklyUrl)).body.schedules.length, 0);
+  await school.pool.query("UPDATE courses SET is_active=false WHERE name='別名'");
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.migrated, 1);
+  const registered = (await admin.get(weeklyUrl)).body.schedules[0];
+  await admin.put(weeklyUrl + "/" + registered.id + "/end", { endDate: week[0] });
+  await admin.post(weeklyUrl + "/migrate", { apply: true });
+  assert.equal((await admin.get(weeklyUrl)).body.schedules[0].endDate, week[0]);
+});
+
+test("expired weekly courses: both labels are held when their eligibility depends on mixed masters or a distant final lesson", async () => {
+  const admin = await weeklyAdmin();
+  await school.setClock(parseJstDateTime("2030-02-26", "16:00").toISOString());
+  await school.pool.query("DELETE FROM class_slots");
+  const week = ["2030-02-19", "2030-02-12", "2030-02-05"];
+  for (const [label, time, days] of [
+    ["重複一", "12:00", week], ["重複二", "12:00", week.map(day => shift(day, -21))],
+    ["直近", "15:00", week], ["将来", "15:00", week.map(day => shift(day, -42))],
+    ["独立", "16:00", week],
+  ] as const) {
+    await school.pool.query("INSERT INTO courses(name,day_of_week,start_time,is_active) VALUES ($1,'火曜',$2,true)", [label, time]);
+    if (time === "12:00") {
+      await school.pool.query("INSERT INTO courses(name,day_of_week,start_time,is_active) VALUES ($1,'火曜',$2,false)", [label, time]);
+    }
+    for (const day of days) await insertLegacy(day, label, time);
+  }
+  const futureId = await insertLegacy("2030-03-12", "将来", "15:00");
+  await school.pool.query("UPDATE class_slots SET created_at = created_at + interval '2 hours' WHERE id=$1", [futureId]);
+  const preview = (await admin.get(weeklyUrl + "/preview")).body;
+  const result = await admin.post(weeklyUrl + "/migrate", { apply: true });
+  assert.equal(preview.migrated, 1);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.migrated, 1);
+  assert.equal(result.body.unresolved, 4);
+  assert.deepEqual((await admin.get(weeklyUrl)).body.schedules.map((course: any) => course.courseLabel), ["独立"]);
+  const pending = (await admin.get(weeklyUrl + "/preview")).body.groups;
+  assert.equal(pending.length, 4);
+  assert.ok(pending.every((group: any) => group.decision === "conflict"));
+  await school.pool.query("UPDATE courses SET is_active=false WHERE name IN ('重複二','直近')");
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.migrated, 2);
+  assert.equal((await admin.get(weeklyUrl)).body.unresolved, 0);
+});
+
+test("weekly migration: uncertain capacity and duplicate legacy rows block competing labels until resolved", async () => {
+  const admin = await weeklyAdmin();
+  await school.setClock(parseJstDateTime("2030-02-26", "16:00").toISOString());
+  await school.pool.query("DELETE FROM class_slots");
+  for (const [name, time, days] of [
+    ["期限切れ一", "15:00", ["2030-02-19", "2030-02-12", "2030-02-05"]],
+    ["期限切れ二", "16:00", ["2030-02-19", "2030-02-12", "2030-02-05"]],
+    ["人数不明", "15:00", ["2030-03-05", "2030-03-12", "2030-03-19"]],
+    ["重複", "16:00", ["2030-03-05", "2030-03-12", "2030-03-19"]],
+  ] as const) {
+    await school.pool.query("INSERT INTO courses(name,day_of_week,start_time) VALUES ($1,'火曜',$2)", [name, time]);
+    for (const day of days) await insertLegacy(day, name, time, 12, 8, name === "人数不明");
+  }
+  await school.pool.query(`INSERT INTO class_slots(id,date,start_time,course_label,class_band,capacity_limit,capacity_current,lesson_start_date_time)
+    SELECT 'duplicate-legacy-id',date,start_time,course_label,class_band,capacity_limit,capacity_current,lesson_start_date_time
+    FROM class_slots WHERE id='2030-03-05_16:00_shokyu'`);
+  const preview = (await admin.get(weeklyUrl + "/preview")).body;
+  assert.equal(preview.migrated, 0);
+  assert.equal(preview.unresolved, 4);
+  const applied = await admin.post(weeklyUrl + "/migrate", { apply: true });
+  assert.equal(applied.body.migrated, 0);
+  assert.equal((await admin.get(weeklyUrl)).body.unresolved, 13);
+  const held = (await admin.get(weeklyUrl + "/preview")).body.groups;
+  assert.equal(held.length, 4);
+  assert.equal(held.find((row: any) => row.courseLabel === "人数不明").decision, "uncertain-capacity");
+  await school.pool.query("UPDATE class_slots SET is_closed=false WHERE course_label='人数不明'");
+  await school.pool.query("DELETE FROM class_slots WHERE id='duplicate-legacy-id'");
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.unresolved, 4);
+  await school.pool.query("UPDATE courses SET is_active=false WHERE name LIKE '期限切れ%'");
+  assert.equal((await admin.post(weeklyUrl + "/migrate", { apply: true })).body.migrated, 2);
+  assert.deepEqual((await admin.get(weeklyUrl)).body.schedules.map((course: any) => course.courseLabel), ["人数不明", "重複"]);
 });

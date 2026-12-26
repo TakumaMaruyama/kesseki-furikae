@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { formatJstDate, getJstDayOfWeek, parseJstDate, startOfJstDay } from "@shared/jst";
+import { addJstDays, formatJstDate, getJstDayOfWeek, parseJstDate } from "@shared/jst";
 import { isOperatingDay } from "@shared/operatingDays";
-import { absences, classSlots, courses, slotIdAliases, weeklyCourseMigration, weeklyCourses } from "@shared/schema";
+import { absences, classSlots, courses, slotIdAliases, weeklyCourseMigration, weeklyCourses, type Course } from "@shared/schema";
 import { fillSchedules, linkMatchingSlots, lockSchedules, normalizedTime, type Transaction } from "./weeklyCourses";
 
 type Occurrence = {
@@ -20,6 +20,11 @@ type Group = {
   classBand: string;
   rows: Occurrence[];
 };
+
+function matchesMaster(course: Course, group: Omit<Group, "rows">) {
+  return course.name.trim() === group.courseLabel && course.dayOfWeek[0] === "日月火水木金土"[group.weekday] &&
+    normalizedTime(course.startTime) === group.startTime;
+}
 
 function weeksApart(first: Occurrence, second: Occurrence) {
   return (parseJstDate(second.day).getTime() - parseJstDate(first.day).getTime()) / 604800000;
@@ -92,16 +97,18 @@ export async function migrateWeeklyCourses(tx: Transaction, apply: boolean, now 
     groups.set(key, group);
   }
   const today = formatJstDate(now);
+  const recentCutoff = formatJstDate(addJstDays(now, -28));
   const reports = [];
   const excluded: string[] = [];
   let unresolved = 0;
   const additions: (typeof weeklyCourses.$inferSelect)[] = [];
   let migrated = 0;
   let linked = 0;
-  for (const { rows, ...identity } of Array.from(groups.values())) {
+  // Determine eligibility for all labels before writing anything. The same
+  // evidence must be used for both a candidate and its possible competitors.
+  const candidates = Array.from(groups.values()).map(({ rows, ...identity }) => {
     const { courseLabel, weekday, startTime, classBand } = identity;
-    const matches = master.filter(c => c.name.trim() === courseLabel &&
-      c.dayOfWeek[0] === "日月火水木金土"[weekday] && normalizedTime(c.startTime) === startTime);
+    const matches = master.filter(course => matchesMaster(course, identity));
     const active = matches.some(c => c.isActive);
     let run = recentRun(rows);
     // An active matching master plus a recurring history supports continuation
@@ -109,34 +116,57 @@ export async function migrateWeeklyCourses(tx: Transaction, apply: boolean, now 
     if (active && run.length === 1 && rows.length >= 3 &&
       recentRun(rows.slice(0, -1)).length >= 2) run = rows;
     const future = run.filter(row => row.day >= today);
-    const normal = run.filter(row => row.ordinary).reverse();
+    const throughDate = rows.at(-1)!.day;
+    const expired = future.length === 0;
+    // Historical-only schedules need stronger evidence than a live schedule.
+    // Use six weekly dates ending at the last registered lesson, even if all
+    // earlier rows share a creation timestamp with the last one.
+    const recent = run.filter(row => weeksApart(row, rows.at(-1)!) < 6 && isOperatingDay(row.day));
+    const normal = (expired ? recent : run).filter(row => row.ordinary).reverse();
     const capacityLimit = usualValue(normal, "capacityLimit");
     const capacityCurrent = usualValue(normal, "capacityCurrent");
-    const throughDate = rows.at(-1)!.day;
     const overlaps = existing.some(c => c.weekday === weekday && c.startTime === startTime && c.classBand === classBand);
-    const otherLabel = Array.from(groups.values()).some(g => g.courseLabel !== courseLabel &&
-      g.weekday === weekday && g.startTime === startTime && g.classBand === classBand &&
-      g.rows.at(-1)!.day >= today && recentRun(g.rows).length >= 2);
     let decision = "weekly";
-    if (!future.length) decision = "past";
-    else if (run.length < 2) decision = rows.length === 1 ? "single" : "isolated";
-    else if (run.length === 2 && !active && !sameBatch(run[0], run[1])) decision = "isolated";
+    if (rows.length === 1) decision = "single";
     else if (matches.length && !active) decision = "inactive";
     else if (weekday === 4) decision = "closed-weekday";
     else if (overlaps) decision = "already-managed";
     else if (!courseLabel || !/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime) ||
       !["初級", "中級", "上級"].includes(classBand)) decision = "invalid";
-    else if (otherLabel || new Set(run.map(row => row.day)).size !== run.length) decision = "conflict";
+    else if (expired && throughDate < recentCutoff) decision = "stale";
+    else if (expired && !active) decision = "unmatched";
+    else if (expired && recent.length < 3) decision = "insufficient-history";
+    else if (run.length < 2 || (run.length === 2 && !active && !sameBatch(run[0], run[1]))) decision = "isolated";
+    else if (new Set(run.map(row => row.day)).size !== run.length) decision = "conflict";
     else if (capacityLimit === undefined || capacityCurrent === undefined ||
-      capacityCurrent < 0 || capacityLimit < capacityCurrent) decision = "uncertain-capacity";
+      capacityCurrent < 0 || capacityLimit < capacityCurrent ||
+      (expired && normal.filter(row => row.capacityLimit === capacityLimit &&
+        row.capacityCurrent === capacityCurrent).length < 2)) decision = "uncertain-capacity";
+    else if (expired) decision = "expired-weekly";
+    const eligible = decision === "weekly" || decision === "expired-weekly";
+    return { identity, rows, run, normal, throughDate, future, capacityLimit, capacityCurrent, decision, eligible,
+      master: active ? "active" : matches.length ? "inactive" : "unmatched" };
+  });
+  const competing = new Map<string, number>();
+  const key = (identity: Omit<Group, "rows">) => JSON.stringify([identity.weekday, identity.startTime, identity.classBand]);
+  for (const candidate of candidates) {
+    // A recurring label awaiting a correction still claims the same schedule.
+    // Preserve its own diagnostic and hold any other label that could take it.
+    if (!candidate.eligible && !["uncertain-capacity", "conflict"].includes(candidate.decision)) continue;
+    const scheduleKey = key(candidate.identity);
+    competing.set(scheduleKey, (competing.get(scheduleKey) ?? 0) + 1);
+  }
+  for (const candidate of candidates) {
+    const { identity, rows, run, normal, throughDate, future, capacityLimit, capacityCurrent } = candidate;
+    const decision = candidate.eligible && (competing.get(key(identity)) ?? 0) > 1 ? "conflict" : candidate.decision;
     reports.push({
-      ...identity, decision, master: active ? "active" : matches.length ? "inactive" : "unmatched",
+      ...identity, decision, master: candidate.master,
       first: run[0].day, throughDate, occurrences: run.length, future: future.length,
       ordinary: normal.length, capacityLimit, capacityCurrent,
       exceptions: normal.filter(row => row.capacityCurrent !== capacityCurrent || row.capacityLimit !== capacityLimit).length,
     });
-    if (decision !== "weekly" || capacityLimit === undefined || capacityCurrent === undefined) {
-      if (["conflict", "uncertain-capacity", "invalid"].includes(decision)) unresolved++;
+    if (!["weekly", "expired-weekly"].includes(decision) || capacityLimit === undefined || capacityCurrent === undefined) {
+      if (["conflict", "uncertain-capacity", "invalid", "stale", "unmatched", "insufficient-history"].includes(decision)) unresolved++;
       else excluded.push(...rows.map(row => row.id));
       continue;
     }
@@ -156,6 +186,6 @@ export async function migrateWeeklyCourses(tx: Transaction, apply: boolean, now 
       .where(and(isNull(classSlots.weeklyCourseId), inArray(classSlots.id, excluded)));
   }
   if (apply && !applied) await tx.insert(weeklyCourseMigration).values({ id: 1 });
-  if (apply) await fillSchedules(tx, additions, startOfJstDay(now));
+  if (apply) await fillSchedules(tx, additions, now);
   return { applied: applied || apply, ready, groups: reports, migrated, linked, unresolved };
 }

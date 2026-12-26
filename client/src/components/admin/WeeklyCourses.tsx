@@ -29,7 +29,9 @@ type Preview = {
 };
 
 const decisions: Record<string, string> = {
-  weekly: "定期", past: "過去のみ", single: "単発", isolated: "直近の反復なし",
+  weekly: "定期", "expired-weekly": "登録期間を過ぎた定期コース", single: "単発", isolated: "直近の反復なし",
+  stale: "最終日から28日超・要確認", unmatched: "有効なコース情報と一致せず・要確認",
+  "insufficient-history": "直近の反復が不足・要確認",
   inactive: "停止中", "closed-weekday": "休館曜日", "already-managed": "登録済み",
   invalid: "日時・クラス帯を確認", conflict: "枠の重複", "uncertain-capacity": "通常人数を判定できない",
 };
@@ -130,7 +132,7 @@ export function WeeklyCourses({ showSchedules }: { showSchedules: boolean }) {
                         <li key={index} className="break-words border-t py-2">
                           {group.courseLabel}・{DAY_OF_WEEK_LABELS[group.weekday]} {group.startTime}・{group.classBand}　
                           {decisions[group.decision]}（{group.occurrences}枠・今後{group.future}枠・最終日 {group.throughDate}）
-                          {group.decision === "weekly" && <p>定員 {group.capacityLimit}・在籍 {group.capacityCurrent}・個別差 {group.exceptions}枠</p>}
+                          {["weekly", "expired-weekly"].includes(group.decision) && <p>定員 {group.capacityLimit}・在籍 {group.capacityCurrent}・個別差 {group.exceptions}枠</p>}
                         </li>
                       ))}
                     </ul>

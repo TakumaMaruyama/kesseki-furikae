@@ -63,7 +63,8 @@ export async function linkMatchingSlots(tx: Transaction, schedule: WeeklyCourse)
   return ids.length;
 }
 
-export async function fillSchedules(tx: Transaction, schedules: WeeklyCourse[], today: Date) {
+export async function fillSchedules(tx: Transaction, schedules: WeeklyCourse[], now: Date) {
+  const today = startOfJstDay(now);
   const horizon = addJstDays(today, DEFAULT_RECURRING_SLOT_WEEKS * 7);
   const through = formatJstDate(horizon);
   const due = schedules.filter(schedule => schedule.throughDate < through &&
@@ -81,6 +82,8 @@ export async function fillSchedules(tx: Transaction, schedules: WeeklyCourse[], 
     for (; formatJstDate(day) <= last; day = addJstDays(day, 7)) {
       cursor = formatJstDate(day);
       if (!isOperatingDay(cursor)) continue;
+      const lessonStartDateTime = parseJstDateTime(cursor, schedule.startTime);
+      if (lessonStartDateTime <= now) continue;
       const id = buildCanonicalSlotId(cursor, schedule.startTime, schedule.classBand as ClassBand);
       if (occupied.has(id)) continue;
       occupied.add(id);
@@ -88,7 +91,7 @@ export async function fillSchedules(tx: Transaction, schedules: WeeklyCourse[], 
         id, date: day, startTime: schedule.startTime, courseLabel: schedule.courseLabel,
         classBand: schedule.classBand, capacityLimit: schedule.capacityLimit,
         capacityCurrent: schedule.capacityCurrent, weeklyCourseId: schedule.id,
-        courseEndDate: schedule.endDate, lessonStartDateTime: parseJstDateTime(cursor, schedule.startTime),
+        courseEndDate: schedule.endDate, lessonStartDateTime,
       });
     }
     if (cursor !== schedule.throughDate) {
@@ -106,7 +109,7 @@ export async function extendWeeklyCourses(now = new Date()) {
   return db.transaction(async tx => {
     await lockSchedules(tx);
     const schedules = await tx.select().from(weeklyCourses).orderBy(asc(weeklyCourses.id));
-    return fillSchedules(tx, schedules, startOfJstDay(now));
+    return fillSchedules(tx, schedules, now);
   });
 }
 
@@ -127,7 +130,8 @@ export async function ensureWeeklyCourses() {
 
 export async function createWeeklyCourses(tx: Transaction, data: CreateSlotRequest) {
   const start = parseJstDate(data.date);
-  const today = startOfJstDay(new Date());
+  const now = new Date();
+  const today = startOfJstDay(now);
   const weekday = getJstDayOfWeek(start);
   if (weekday === 4) throw new Error("木曜は休館日です。");
   if (start < today || start > addJstDays(today, DEFAULT_RECURRING_SLOT_WEEKS * 7)) {
@@ -147,7 +151,7 @@ export async function createWeeklyCourses(tx: Transaction, data: CreateSlotReque
     await linkMatchingSlots(tx, schedule);
     schedules.push(schedule);
   }
-  const createdSlots = await fillSchedules(tx, schedules, today);
+  const createdSlots = await fillSchedules(tx, schedules, now);
   const owned = await tx.select({ id: classSlots.weeklyCourseId }).from(classSlots)
     .where(inArray(classSlots.weeklyCourseId, schedules.map(schedule => schedule.id)));
   if (schedules.some(schedule => !owned.some(slot => slot.id === schedule.id))) {
@@ -163,7 +167,7 @@ export async function setCourseEnd(tx: Transaction, id: string, endDate: string 
   await tx.select({ id: classSlots.id }).from(classSlots).where(eq(classSlots.weeklyCourseId, id))
     .orderBy(asc(classSlots.id)).for("update");
   await tx.update(classSlots).set({ courseEndDate: endDate }).where(eq(classSlots.weeklyCourseId, id));
-  await fillSchedules(tx, [schedule], startOfJstDay(new Date()));
+  await fillSchedules(tx, [schedule], new Date());
   return schedule;
 }
 
