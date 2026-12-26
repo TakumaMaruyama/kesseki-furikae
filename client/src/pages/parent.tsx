@@ -25,6 +25,7 @@ import {
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { Calendar } from "@/components/ui/calendar";
+import { SiblingBooking, type BookingChild } from "@/components/sibling-booking";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { addJstDays, formatJstDate, parseJstDate } from "@shared/jst";
@@ -267,6 +268,7 @@ export default function ParentPage() {
   const [selectedDate, setSelectedDate] = useState<Date | undefined>(undefined);
   const [showConfirmCodeDialog, setShowConfirmCodeDialog] = useState(false);
   const [confirmItems, setConfirmItems] = useState<BatchResultItem[]>([]);
+  const [siblings, setSiblings] = useState<BookingChild[]>();
   const [duplicateAbsenceInfo, setDuplicateAbsenceInfo] = useState<DuplicateAbsenceInfo | null>(null);
   const [optionalOpen, setOptionalOpen] = useState(false);
   const reasonInputRef = useRef<HTMLInputElement | null>(null);
@@ -700,10 +702,12 @@ export default function ParentPage() {
       }
 
       queryClient.invalidateQueries({ queryKey: ["/api/admin/daily-lessons"] });
-      toast({
-        title: `${getReportTypeLabel(firstAbsence.reportType)}連絡を受け付けました`,
-        description: "確認コード一覧を表示しています。",
-      });
+      if (items.length === 1) {
+        toast({
+          title: `${getReportTypeLabel(firstAbsence.reportType)}連絡を受け付けました`,
+          description: "確認コード一覧を表示しています。",
+        });
+      }
     } catch (error: any) {
       if (error?.code === "DUPLICATE_ABSENCE") {
         const rowIndex = typeof error.rowIndex === "number" ? error.rowIndex : 0;
@@ -736,6 +740,7 @@ export default function ParentPage() {
         description: "欠席連絡をキャンセルしました。",
       });
       setAbsenceData(null);
+      setConfirmItems([]);
       setSearchParams2(null);
       queryClient.invalidateQueries({ queryKey: ["/api/search-slots"] });
     },
@@ -837,6 +842,32 @@ export default function ParentPage() {
     && absenceData.makeupStatus === "PENDING"
     && isMakeupDeadlineOpen(absenceData.makeupDeadline);
 
+  const openSiblings = () => {
+    if (!absenceData?.resumeToken || !absenceData.confirmCode) return;
+    const initial = confirmItems.length ? confirmItems : [{
+      ...absenceData,
+      absenceId: absenceData.id,
+      absentDateISO: absenceData.absentDate,
+      resumeToken: absenceData.resumeToken,
+      confirmCode: absenceData.confirmCode,
+    }];
+    setSiblings(initial);
+    setShowConfirmCodeDialog(false);
+    window.scrollTo(0, 0);
+  };
+
+  const returnToSingle = (child: BookingChild) => {
+    const single: AbsenceData = {
+      ...child, id: child.absenceId, absentDate: child.absentDateISO,
+      reportType: "ABSENCE", makeupStatus: "PENDING", contactEmail: null,
+    };
+    setAbsenceData(single);
+    setConfirmItems([]);
+    setSiblings(undefined);
+    activateSearchFromAbsence(single);
+    window.scrollTo(0, 0);
+  };
+
   return (
     <div className="min-h-screen bg-background">
       <header className="sticky top-0 z-40 w-full border-b bg-background/95 backdrop-filter supports-[backdrop-filter]:bg-background/60">
@@ -848,6 +879,7 @@ export default function ParentPage() {
       </header>
 
       <main className="container max-w-2xl px-4 py-8 md:py-12 space-y-8">
+        {siblings ? <SiblingBooking initial={siblings} onSingle={returnToSingle} /> : <>
         {showEmailNoticeBanner && (
           <div className="rounded-lg border border-yellow-200 bg-yellow-50 p-4" data-testid="email-feature-notice">
             <p className="mb-1 text-sm font-semibold text-yellow-800">重要なお知らせ</p>
@@ -1422,6 +1454,11 @@ export default function ParentPage() {
           )}
         </section>
 
+        {canSearchMakeup && (
+          <Button className="w-full" variant="outline" onClick={openSiblings} disabled={cancelAbsenceMutation.isPending}>
+            {confirmItems.length > 1 ? "きょうだいまとめて振替" : "きょうだいを追加"}
+          </Button>
+        )}
         {searchParams2 && canSearchMakeup && (
           <section>
             <h2 className="text-2xl font-semibold mb-6">検索結果</h2>
@@ -1609,6 +1646,7 @@ export default function ParentPage() {
             バグ報告フォームを開く
           </a>
         </section>
+        </>}
       </main>
 
 
@@ -1717,8 +1755,12 @@ export default function ParentPage() {
               <li>{isEmailNoticeActive ? EMAIL_CONFIRM_NOTICE_MESSAGE : "メールアドレスを入力した場合は、メールでも確認コードが届きます"}</li>
             </ul>
           </div>
+          {confirmItems.length > 1 && canSearchMakeup && (
+            <Button className="w-full" onClick={openSiblings}>きょうだいまとめて振替</Button>
+          )}
           <Button
             onClick={() => setShowConfirmCodeDialog(false)}
+            variant={confirmItems.length > 1 && canSearchMakeup ? "outline" : "default"}
             className="w-full"
             data-testid="button-close-confirm-dialog"
           >

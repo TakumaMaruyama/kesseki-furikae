@@ -3,7 +3,8 @@ import { createServer, type Server } from "http";
 import rateLimit from "express-rate-limit";
 import { storage } from "./storage";
 import { db } from "./db";
-import { classSlots, absences, requests, trialParticipants, closureEvents, closureEventSlots } from "@shared/schema";
+import { classSlots, absences, requests, trialParticipants, closureEvents, closureEventSlots, globalSettings, batchBookingSchema } from "@shared/schema";
+import { createHash } from "node:crypto";
 import { eq, and, gte, lte, lt, asc, desc, inArray, sql } from "drizzle-orm";
 import {
   createAbsencesBatchRequestSchema,
@@ -25,7 +26,7 @@ import {
   validateClosureCodeRequestSchema,
   redeemClosureCodeRequestSchema,
 } from "@shared/schema";
-import type { BookRequest, InsertNewEnrollee } from "@shared/schema";
+import type { Absence, BatchBooking, BookRequest, InsertNewEnrollee } from "@shared/schema";
 import { sendConfirmationEmail, sendExpiredEmail, sendAbsenceConfirmationEmail, sendMakeupConfirmationEmail, sendCancellationEmail, sendRequestCancellationEmail } from "./email-service";
 import { createId } from "@paralleldrive/cuid2";
 import { format, addDays } from "date-fns";
@@ -938,6 +939,14 @@ type CancelAbsenceResult = {
   alreadyCancelled: boolean;
 };
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function lockSlots(tx: Transaction, slotIds: string[]) {
+  if (!slotIds.length) return [];
+  return tx.select().from(classSlots)
+    .where(inArray(classSlots.id, slotIds)).orderBy(asc(classSlots.id)).for("update");
+}
+
 async function cancelAbsenceWithRelated(absenceId: string, options: CancelAbsenceOptions): Promise<CancelAbsenceResult> {
   return db.transaction(async (tx) => {
     const [absence] = await tx.select().from(absences).where(eq(absences.id, absenceId)).for("update");
@@ -963,14 +972,26 @@ async function cancelAbsenceWithRelated(absenceId: string, options: CancelAbsenc
       };
     }
 
+    const relatedRequests = await tx.select().from(requests)
+      .where(eq(requests.absenceId, absence.id)).orderBy(asc(requests.id)).for("update");
+    const destinationIds = new Map<string, string>();
+    for (const request of relatedRequests) {
+      if (request.status !== "確定") continue;
+      const reference = await resolveRequestSlotReference(tx, request);
+      if (reference) destinationIds.set(request.id, reference.canonicalSlotId);
+    }
+    const slotIds = Array.from(destinationIds.values());
+    if (originalSlotRef) slotIds.push(originalSlotRef.canonicalSlotId);
+    const lockedSlots = await lockSlots(tx, slotIds);
+
     if (shouldRestoreOriginalSlotCurrent && options.enforceGraceRule && !isWithinAbsenceGracePeriod(absence.createdAt)) {
-      const originalSlot = originalSlotRef?.slot;
+      const originalSlot = lockedSlots.find(slot => slot.id === originalSlotRef?.canonicalSlotId);
       if (!originalSlot) {
         throw new Error("ORIGINAL_SLOT_NOT_FOUND");
       }
       const trialParticipantCount = await getTrialParticipantCountForSlot(
         tx,
-        originalSlotRef.canonicalSlotId,
+        originalSlot.id,
       );
       if (!hasRemainingCapacity({ ...originalSlot, trialParticipantCount }, 1)) {
         throw new Error("GRACE_RULE_BLOCKED");
@@ -996,19 +1017,17 @@ async function cancelAbsenceWithRelated(absenceId: string, options: CancelAbsenc
       };
     }
 
-    const relatedRequests = await tx.select().from(requests)
-      .where(eq(requests.absenceId, absence.id)).orderBy(asc(requests.id)).for("update");
     for (const request of relatedRequests) {
       if (request.status === "確定") {
-        const requestSlotRef = await resolveRequestSlotReference(tx, request);
-        if (requestSlotRef) {
+        const destinationId = destinationIds.get(request.id);
+        if (destinationId) {
           await tx
             .update(classSlots)
             .set({
               capacityMakeupUsed: sql`GREATEST(0, ${classSlots.capacityMakeupUsed} - 1)`,
               updatedAt: new Date(),
             })
-            .where(eq(classSlots.id, requestSlotRef.canonicalSlotId));
+            .where(eq(classSlots.id, destinationId));
         }
 
         await tx
@@ -1139,250 +1158,246 @@ type MakeupBookingOptions = {
   requireReceipt?: boolean;
 };
 
-async function createMakeupBooking(data: BookRequest, options: MakeupBookingOptions) {
-  const now = new Date();
-  const cancelToken = createId();
-  const requestId = createId();
+const receiptError = "保存した連絡詳細リンク、または確認コードから開き直してください。";
 
-  const bookingResult = await db.transaction(async (tx) => {
-    const slotRef = await resolveSlotReference(tx, data.toSlotId);
-    const slot = slotRef?.slot;
-    if (!slotRef || !slot) {
-      throw new Error("BOOK_SLOT_NOT_FOUND");
-    }
+class BookingError extends Error {
+  constructor(code: string, readonly rowIndex: number) {
+    super(code);
+  }
+}
 
-    if (slot.classBand !== data.declaredClassBand) {
-      throw new Error("BOOK_CLASS_BAND_MISMATCH");
-    }
+function checkBookableAbsence(absence: Absence, now: Date, index: number) {
+  if (absence.makeupStatus === "CANCELLED") throw new BookingError("BOOK_ABSENCE_CANCELLED", index);
+  if (absence.reportType === "LATE") throw new BookingError("BOOK_LATE_NOT_BOOKABLE", index);
+  if (absence.makeupStatus === "EXPIRED" || isDeadlineExpired(absence.makeupDeadline, now)) {
+    throw new BookingError("BOOK_ABSENCE_DEADLINE", index);
+  }
+  if (absence.makeupStatus === "MAKEUP_CONFIRMED") throw new BookingError("BOOK_ABSENCE_ALREADY_CONFIRMED", index);
+  if (absence.makeupStatus !== "PENDING") throw new BookingError("BOOK_ABSENCE_NOT_PENDING", index);
+}
 
-    if (slot.isClosed) {
-      throw new Error("BOOK_SLOT_CLOSED");
-    }
-
-    const slotStartDateTime = getCanonicalSlotStartDateTime(slot);
-    if (isSlotStarted(slot, now)) {
-      throw new Error("BOOK_SLOT_STARTED");
-    }
-
-    const trialParticipantCount = await getTrialParticipantCountForSlot(
-      tx,
-      slotRef.canonicalSlotId,
-    );
-    if (!options.allowOverCapacity && !hasRemainingCapacity({ ...slot, trialParticipantCount }, 1)) {
-      throw new Error("BOOK_SLOT_FULL");
-    }
-
-    // Different absences for one child can race for the same lesson, including
-    // different grade slots at that time. Serialize before checking occupancy.
-    const bookingLockKey = `booking:${normalizeAbsenceNameForDuplicate(data.childName)}:${slotStartDateTime.toISOString()}`;
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${bookingLockKey}))`);
-    const sameTimeRequests = await tx.select({ childName: requests.childName }).from(requests).where(and(
-      eq(requests.status, "確定"),
-      eq(requests.toSlotStartDateTime, slotStartDateTime),
-    ));
-    if (sameTimeRequests.some(request => normalizeAbsenceNameForDuplicate(request.childName) === normalizeAbsenceNameForDuplicate(data.childName))) {
-      throw new Error("BOOK_DUPLICATE_CHILD");
-    }
-
-    if (options.requireAbsence && !data.absenceId) {
-      throw new Error("BOOK_ABSENCE_REQUIRED");
-    }
-
-    let confirmCode: string | null = null;
-    let txContactEmail: string | null = null;
-    let claimedAbsenceId: string | null = null;
-    if (data.absenceId) {
-      const [absence] = await tx.select().from(absences).where(eq(absences.id, data.absenceId));
-      if (!absence) {
-        throw new Error("BOOK_ABSENCE_NOT_FOUND");
-      }
-      if (
-        absence.childName !== data.childName
-        || absence.declaredClassBand !== data.declaredClassBand
-        || formatJstDate(absence.absentDate) !== data.absentDateISO
-      ) {
-        throw new Error("BOOK_ABSENCE_MISMATCH");
-      }
-      if (isAbsenceCancelledStatus(absence.makeupStatus)) {
-        throw new Error("BOOK_ABSENCE_CANCELLED");
-      }
-      if (absence.reportType === "LATE") {
-        throw new Error("BOOK_LATE_NOT_BOOKABLE");
-      }
-      if (absence.makeupStatus !== "PENDING") {
-        throw new Error("BOOK_ABSENCE_NOT_PENDING");
-      }
-      if (isDeadlineExpired(absence.makeupDeadline, now)) {
-        throw new Error("BOOK_ABSENCE_DEADLINE");
-      }
-
-      const alreadyConfirmed = await tx.select().from(requests).where(and(
-        eq(requests.absenceId, absence.id),
-        eq(requests.status, "確定"),
-      ));
-      if (alreadyConfirmed.length > 0) {
-        throw new Error("BOOK_ABSENCE_ALREADY_CONFIRMED");
-      }
-
-      const [claimedAbsence] = await tx
-        .update(absences)
-        .set({
-          makeupStatus: "MAKEUP_CONFIRMED",
-          updatedAt: new Date(),
-        })
-        .where(and(
-          eq(absences.id, absence.id),
-          eq(absences.makeupStatus, "PENDING"),
-        ))
-        .returning();
-      if (!claimedAbsence) {
-        throw new Error("BOOK_ABSENCE_NOT_PENDING");
-      }
-
-      claimedAbsenceId = claimedAbsence.id;
-      txContactEmail = claimedAbsence.contactEmail;
-      confirmCode = claimedAbsence.confirmCode;
-    }
-
-    const capacityCondition = options.allowOverCapacity
-      ? eq(classSlots.id, slotRef.canonicalSlotId)
-      : and(
-          eq(classSlots.id, slotRef.canonicalSlotId),
-          sql`${classSlots.capacityLimit} - ${classSlots.capacityCurrent} - ${classSlots.capacityMakeupUsed} - (
-            SELECT COUNT(*)
-            FROM ${trialParticipants}
-            WHERE ${trialParticipants.slotId} = ${classSlots.id}
-          ) >= 1`,
-        );
-
-    const [updatedSlot] = await tx
-      .update(classSlots)
-      .set({
-        capacityMakeupUsed: sql`${classSlots.capacityMakeupUsed} + 1`,
-        updatedAt: new Date(),
-      })
-      .where(capacityCondition)
-      .returning();
-    if (!updatedSlot) {
-      throw new Error("BOOK_SLOT_FULL");
-    }
-
-    const [request] = await tx.insert(requests).values({
-      id: requestId,
-      userId: null,
-      childId: data.childId || null,
-      absenceId: claimedAbsenceId || data.absenceId || null,
-      childName: data.childName,
-      declaredClassBand: data.declaredClassBand,
-      absentDate: parseJstDate(data.absentDateISO),
-      toSlotId: slotRef.canonicalSlotId,
-      status: "確定",
-      contactEmail: txContactEmail,
-      confirmToken: null,
-      declineToken: null,
-      cancelToken,
-      confirmCode,
-      toSlotStartDateTime: slotStartDateTime,
-    }).returning();
-
-    return {
-      contactEmail: txContactEmail,
-      slotForEmail: {
-        courseLabel: updatedSlot.courseLabel,
-        date: updatedSlot.date,
-        startTime: updatedSlot.startTime,
-        classBand: updatedSlot.classBand,
-      },
-      requestIdForEmail: request.id,
-    };
-  });
-
+function makeupDateRange(absentDate: Date, days: number) {
   return {
-    ...bookingResult,
-    cancelToken,
+    startRange: addJstDays(absentDate, -days),
+    endRange: endOfJstDay(addJstDays(absentDate, days)),
   };
 }
 
-function respondMakeupBookingError(res: Response, error: any) {
-  if (error.message === "BOOK_SLOT_NOT_FOUND") {
-    return res.status(404).json({ success: false, message: "指定された枠が見つかりません。" });
-  }
-  if (error.message === "BOOK_CLASS_BAND_MISMATCH") {
-    return res.status(400).json({ success: false, message: "クラス帯が一致しません。" });
-  }
-  if (error.message === "BOOK_SLOT_STARTED") {
-    return res.status(400).json({ success: false, message: "この枠は開始時刻を過ぎているため予約できません。" });
-  }
-  if (error.message === "BOOK_SLOT_FULL") {
-    return res.status(400).json({ success: false, message: "この枠は満席のため予約できません。" });
-  }
-  if (error.message === "BOOK_SLOT_CLOSED") {
-    return res.status(400).json({ success: false, message: "この枠は休講のため予約できません。" });
-  }
-  if (error.message === "BOOK_DUPLICATE_CHILD") {
-    return res.status(400).json({
-      success: false,
-      message: "同じお子様は既にこの枠に登録済みです。重複して登録することはできません。",
+type BookingInput = BookRequest | BatchBooking["items"][number];
+
+async function createMakeupBookings(
+  inputs: BookingInput[],
+  options: MakeupBookingOptions,
+  attemptId?: string,
+  checkOnly = false,
+) {
+  return db.transaction(async (tx) => {
+    // Cancellation also starts with the absence. Lock all rows in database order
+    // before resolving slots, including when another family submits in reverse.
+    const ids = inputs.flatMap(input => input.absenceId ? [input.absenceId] : []);
+    const lockedAbsences = ids.length ? await tx.select().from(absences)
+      .where(inArray(absences.id, ids)).orderBy(asc(absences.id)).for("update") : [];
+    const entries = inputs.map((input, index) => {
+      const absence = lockedAbsences.find(row => row.id === input.absenceId);
+      if (options.requireAbsence && !input.absenceId) throw new BookingError("BOOK_ABSENCE_REQUIRED", index);
+      if (options.requireReceipt && (!absence || absence.resumeToken !== input.resumeToken)) {
+        throw new BookingError("BOOK_RECEIPT_INVALID", index);
+      }
+      if (input.absenceId && !absence) throw new BookingError("BOOK_ABSENCE_NOT_FOUND", index);
+      if (absence && "childName" in input && absence.declaredClassBand !== input.declaredClassBand) {
+        throw new BookingError("BOOK_CLASS_BAND_MISMATCH", index);
+      }
+      if (absence && "childName" in input && (
+        absence.childName !== input.childName
+        || formatJstDate(absence.absentDate) !== input.absentDateISO
+      )) throw new BookingError("BOOK_ABSENCE_MISMATCH", index);
+
+      // Bind a retry to this submission and absence without storing a new batch
+      // record. A cancelled request keeps its ID and cannot be recreated.
+      const id = attemptId
+        ? createHash("sha256").update(JSON.stringify([attemptId, input.absenceId])).digest("hex")
+        : createId();
+      return { input, absence, id, index };
     });
+
+    const references = await Promise.all(entries.map(({ input }) => resolveSlotReference(tx, input.toSlotId)));
+    const slotIds = references.flatMap(ref => ref ? [ref.canonicalSlotId] : []);
+    const lockedSlots = await lockSlots(tx, slotIds);
+    const bookings = entries.map((entry, index) => {
+      const slot = lockedSlots.find(row => row.id === references[index]?.canonicalSlotId);
+      if (!slot) throw new BookingError("BOOK_SLOT_NOT_FOUND", index);
+      const { absence, input } = entry;
+      const details = absence ?? ("childName" in input ? input : undefined);
+      if (!details) throw new BookingError("BOOK_ABSENCE_REQUIRED", index);
+      const start = getCanonicalSlotStartDateTime(slot);
+      const key = `booking:${normalizeAbsenceNameForDuplicate(details.childName)}:${start.toISOString()}`;
+      return { ...entry, slot, details, start, key };
+    });
+
+    const existing = ids.length ? await tx.select().from(requests)
+      .where(inArray(requests.absenceId, ids)) : [];
+    if (attemptId) {
+      const previous = bookings.map(({ id, absence, slot, start }) => existing.find(row =>
+        row.id === id && row.absenceId === absence?.id && row.toSlotId === slot.id
+        && row.toSlotStartDateTime.getTime() === start.getTime()
+        && row.status === "確定" && absence?.makeupStatus === "MAKEUP_CONFIRMED"
+      ));
+      if (previous.every(Boolean)) return { created: false as const, bookings };
+      const replay = bookings.find(({ id }) => existing.some(row => row.id === id));
+      if (replay) throw new BookingError("BOOK_REPLAY_CHANGED", replay.index);
+      if (checkOnly) return null;
+    }
+
+    // Different absences for one child may point to different grade slots
+    // at the same time. Acquire these locks in the same order in both flows.
+    const keys = bookings.map(booking => booking.key);
+    for (const key of Array.from(new Set(keys)).sort()) {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+    }
+    const sameTime = await tx.select({ childName: requests.childName, start: requests.toSlotStartDateTime })
+      .from(requests).where(and(eq(requests.status, "確定"), inArray(requests.toSlotStartDateTime, bookings.map(b => b.start))));
+    const occupied = new Set(sameTime.map(row => `booking:${normalizeAbsenceNameForDuplicate(row.childName)}:${row.start.toISOString()}`));
+    const [settings] = await tx.select().from(globalSettings).where(eq(globalSettings.id, 1));
+    const now = new Date();
+    for (const { index, slot, absence, details, key } of bookings) {
+      if (absence) {
+        checkBookableAbsence(absence, now, index);
+        if (existing.some(row => row.absenceId === absence.id && row.status === "確定")) {
+          throw new BookingError("BOOK_ABSENCE_ALREADY_CONFIRMED", index);
+        }
+        if (options.requireReceipt) {
+          const { startRange, endRange } = makeupDateRange(absence.absentDate, settings?.makeupWindowDays || 30);
+          if (slot.date < startRange || slot.date > endRange) throw new BookingError("BOOK_SLOT_OUTSIDE_RANGE", index);
+        }
+      }
+      if (slot.classBand !== details.declaredClassBand) throw new BookingError("BOOK_CLASS_BAND_MISMATCH", index);
+      if (slot.isClosed) throw new BookingError("BOOK_SLOT_CLOSED", index);
+      if (isSlotStarted(slot, now)) throw new BookingError("BOOK_SLOT_STARTED", index);
+      if (occupied.has(key)) throw new BookingError("BOOK_DUPLICATE_CHILD", index);
+      occupied.add(key);
+    }
+
+    for (const slot of lockedSlots) {
+      const group = bookings.filter(booking => booking.slot.id === slot.id);
+      const seats = group.length;
+      const capacityCondition = options.allowOverCapacity
+        ? eq(classSlots.id, slot.id)
+        : and(eq(classSlots.id, slot.id),
+            sql`${classSlots.capacityLimit} - ${classSlots.capacityCurrent} - ${classSlots.capacityMakeupUsed} - (
+              SELECT COUNT(*) FROM ${trialParticipants} WHERE ${trialParticipants.slotId} = ${classSlots.id}
+            ) >= ${seats}`);
+      const [updated] = await tx.update(classSlots)
+        .set({ capacityMakeupUsed: sql`${classSlots.capacityMakeupUsed} + ${seats}`, updatedAt: now })
+        .where(capacityCondition).returning({ id: classSlots.id });
+      if (!updated) throw new BookingError("BOOK_SLOT_FULL", group[0].index);
+    }
+
+    const created = [];
+    for (const booking of bookings) {
+      const { absence, details, slot, id, start, index } = booking;
+      if (absence) {
+        const [claimed] = await tx.update(absences).set({ makeupStatus: "MAKEUP_CONFIRMED", updatedAt: now })
+          .where(and(eq(absences.id, absence.id), eq(absences.makeupStatus, "PENDING"))).returning({ id: absences.id });
+        if (!claimed) throw new BookingError("BOOK_ABSENCE_NOT_PENDING", index);
+      }
+      const cancelToken = createId();
+      await tx.insert(requests).values({
+        id,
+        userId: null,
+        childId: absence?.childId ?? ("childId" in details ? details.childId : null),
+        absenceId: absence?.id ?? null,
+        childName: details.childName,
+        declaredClassBand: details.declaredClassBand,
+        absentDate: "absentDate" in details ? details.absentDate : parseJstDate(details.absentDateISO),
+        toSlotId: slot.id,
+        status: "確定",
+        contactEmail: absence?.contactEmail ?? null,
+        confirmToken: null,
+        declineToken: null,
+        cancelToken,
+        confirmCode: absence?.confirmCode ?? null,
+        toSlotStartDateTime: start,
+      });
+      created.push({ ...booking, cancelToken });
+    }
+    return { created: true as const, bookings: created };
+  });
+}
+
+async function notifyBookings(result: NonNullable<Awaited<ReturnType<typeof createMakeupBookings>>>) {
+  if (!result.created) return;
+  for (const { absence, slot, id, cancelToken } of result.bookings) {
+    if (!absence?.contactEmail) continue;
+    try {
+      await sendMakeupConfirmationEmail(
+        absence.contactEmail, absence.childName, slot.courseLabel,
+        format(slot.date, "yyyy年M月d日(E)", { locale: ja }), slot.startTime, slot.classBand, id, cancelToken,
+      );
+    } catch {
+      console.error("振替確定メール送信エラー");
+    }
   }
-  if (error.message === "BOOK_ABSENCE_REQUIRED") {
-    return res.status(400).json({ success: false, message: "公開予約には欠席情報が必要です。" });
+}
+
+const bookingMessages: Record<string, string> = {
+  BOOK_SLOT_NOT_FOUND: "指定された枠が見つかりません。",
+  BOOK_CLASS_BAND_MISMATCH: "クラス帯が一致しません。",
+  BOOK_SLOT_STARTED: "この枠は開始時刻を過ぎているため予約できません。",
+  BOOK_SLOT_FULL: "この枠は満席のため予約できません。",
+  BOOK_SLOT_CLOSED: "この枠は休講のため予約できません。",
+  BOOK_DUPLICATE_CHILD: "同じお子様は既にこの枠に登録済みです。重複して登録することはできません。",
+  BOOK_ABSENCE_REQUIRED: "公開予約には欠席情報が必要です。",
+  BOOK_ABSENCE_MISMATCH: "欠席情報と予約内容が一致しません。",
+  BOOK_ABSENCE_NOT_FOUND: "欠席情報が見つかりません。",
+  BOOK_ABSENCE_CANCELLED: "キャンセル済みの欠席連絡では予約できません。",
+  BOOK_LATE_NOT_BOOKABLE: "遅刻連絡では振替予約できません。",
+  BOOK_ABSENCE_NOT_PENDING: "この欠席連絡は現在予約可能な状態ではありません。",
+  BOOK_ABSENCE_DEADLINE: "振替期限が過ぎているため予約できません。",
+  BOOK_ABSENCE_ALREADY_CONFIRMED: "この欠席連絡は既に振替予約が確定しています。",
+  BOOK_SLOT_OUTSIDE_RANGE: "この欠席の振替可能期間外です。",
+  BOOK_REPLAY_CHANGED: "予約状況が変わりました。確認コードで現在の予約をご確認ください。",
+  BOOK_RECEIPT_INVALID: receiptError,
+};
+
+function respondMakeupBookingError(res: Response, error: unknown) {
+  if (error instanceof ZodError) {
+    return res.status(400).json({ success: false, message: "予約内容を確認してください。" });
   }
-  if (error.message === "BOOK_ABSENCE_MISMATCH") {
-    return res.status(400).json({ success: false, message: "欠席情報と予約内容が一致しません。" });
+  if (!(error instanceof BookingError)) {
+    return res.status(500).json({ success: false, message: "予約結果を確認できませんでした。" });
   }
-  if (error.message === "BOOK_ABSENCE_NOT_FOUND") {
-    return res.status(400).json({ success: false, message: "欠席情報が見つかりません。" });
+  const code = error.message;
+  if (code === "BOOK_RECEIPT_INVALID") return res.status(403).json({ success: false, message: receiptError });
+  return res.status(code === "BOOK_SLOT_NOT_FOUND" ? 404 : 400).json({
+    success: false, message: bookingMessages[code], code, rowIndex: error.rowIndex,
+  });
+}
+
+async function handleBatchBooking(req: Request, res: Response, checkOnly: boolean) {
+  try {
+    const { items, attemptId } = batchBookingSchema.parse(req.body);
+    const result = await createMakeupBookings(items, {
+      allowOverCapacity: false, requireAbsence: true, requireReceipt: true,
+    }, attemptId, checkOnly);
+    if (!result) return res.json({ status: "unknown" });
+    await notifyBookings(result);
+    return res.json({
+      status: "確定",
+      bookings: result.bookings.map(({ id, absence, slot }) => ({
+        requestId: id, absenceId: absence!.id, classBand: slot.classBand,
+        date: formatJstDate(slot.date), startTime: slot.startTime,
+      })),
+    });
+  } catch (error) {
+    return respondMakeupBookingError(res, error);
   }
-  if (error.message === "BOOK_ABSENCE_CANCELLED") {
-    return res.status(400).json({ success: false, message: "キャンセル済みの欠席連絡では予約できません。" });
-  }
-  if (error.message === "BOOK_LATE_NOT_BOOKABLE") {
-    return res.status(400).json({ success: false, message: "遅刻連絡では振替予約できません。" });
-  }
-  if (error.message === "BOOK_ABSENCE_NOT_PENDING") {
-    return res.status(400).json({ success: false, message: "この欠席連絡は現在予約可能な状態ではありません。" });
-  }
-  if (error.message === "BOOK_ABSENCE_DEADLINE") {
-    return res.status(400).json({ success: false, message: "振替期限が過ぎているため予約できません。" });
-  }
-  if (error.message === "BOOK_ABSENCE_ALREADY_CONFIRMED") {
-    return res.status(400).json({ success: false, message: "この欠席連絡は既に振替予約が確定しています。" });
-  }
-  return res.status(400).json({ error: error.message });
 }
 
 async function handleMakeupBooking(req: Request, res: Response, options: MakeupBookingOptions) {
   try {
     const data = bookRequestSchema.parse(req.body);
-    // An ID, name, grade and lesson are not proof of ownership. Check the
-    // private receipt before any availability or existing-booking responses.
-    if (options.requireReceipt) {
-      if (!data.absenceId) throw new Error("BOOK_ABSENCE_REQUIRED");
-      const absence = data.resumeToken ? await storage.getAbsenceByResumeToken(data.resumeToken) : null;
-      if (!absence || absence.id !== data.absenceId) {
-        return res.status(403).json({ success: false, message: "保存した連絡詳細リンク、または確認コードから開き直してください。" });
-      }
-    }
-    const bookingResult = await createMakeupBooking(data, options);
-
-    if (bookingResult.contactEmail) {
-      try {
-        await sendMakeupConfirmationEmail(
-          bookingResult.contactEmail,
-          data.childName,
-          bookingResult.slotForEmail.courseLabel,
-          format(bookingResult.slotForEmail.date, "yyyy年M月d日(E)", { locale: ja }),
-          bookingResult.slotForEmail.startTime,
-          bookingResult.slotForEmail.classBand,
-          bookingResult.requestIdForEmail,
-          bookingResult.cancelToken,
-        );
-      } catch (error: any) {
-        console.error("振替確定メール送信エラー:", error.message);
-      }
-    }
-
+    const result = await createMakeupBookings([data], options);
+    if (result) await notifyBookings(result);
     return res.json({ success: true, status: "確定", message: "振替予約が成立しました。" });
   } catch (error: any) {
     return respondMakeupBookingError(res, error);
@@ -2774,9 +2789,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const settings = await storage.getGlobalSettings();
       const makeupWindowDays = settings?.makeupWindowDays || 30;
 
-      const absentDate = parseJstDate(data.absentDateISO);
-      const startRange = addJstDays(absentDate, -makeupWindowDays);
-      const endRange = endOfJstDay(addJstDays(absentDate, makeupWindowDays));
+      const { startRange, endRange } = makeupDateRange(parseJstDate(data.absentDateISO), makeupWindowDays);
 
       const allSlots = await storage.getClassSlotsByDateRange(startRange, endRange);
       const trialParticipantCounts = await storage.getTrialParticipantCountsBySlotIds(
@@ -2845,6 +2858,34 @@ export async function registerRoutes(app: Express): Promise<Server> {
       requireAbsence: false,
     });
   });
+
+  // Share the existing code exchange limit. A legacy collision must never
+  // expose multiple receipts through a single code.
+  app.post("/api/book-batch/add", bookingTokenRateLimiter, async (req, res) => {
+    try {
+      const code = typeof req.body?.confirmCode === "string" ? normalizeConfirmCode(req.body.confirmCode) : "";
+      if (!isValidConfirmCode(code)) return res.status(400).json({ error: "確認コードを6文字で入力してください。" });
+      const matches = await storage.getAbsencesByConfirmCode(code);
+      if (matches.length !== 1) {
+        return res.status(400).json({ error: "確認コードを照合できません。コードを確認して再入力してください。" });
+      }
+      const [absence] = matches;
+      checkBookableAbsence(absence, new Date(), 0);
+      return res.json({
+        absenceId: absence.id,
+        childName: absence.childName,
+        declaredClassBand: absence.declaredClassBand,
+        absentDateISO: formatJstDate(absence.absentDate),
+        makeupDeadline: formatJstDate(absence.makeupDeadline),
+        resumeToken: absence.resumeToken,
+      });
+    } catch (error) {
+      return respondMakeupBookingError(res, error);
+    }
+  });
+
+  app.post("/api/book-batch", (req, res) => handleBatchBooking(req, res, false));
+  app.post("/api/book-batch/result", (req, res) => handleBatchBooking(req, res, true));
 
   app.post("/api/book", async (req, res) => {
     return handleMakeupBooking(req, res, {

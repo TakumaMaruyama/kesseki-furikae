@@ -4,6 +4,9 @@ const record = (kind: string) => async (...args: unknown[]) => { deliveries.push
 export const sendConfirmationEmail = record("confirmation");
 export const sendExpiredEmail = record("expired");
 export const sendAbsenceConfirmationEmail = record("absence");
-export const sendMakeupConfirmationEmail = record("makeup");
+export const sendMakeupConfirmationEmail = async (...args: unknown[]) => {
+  await record("makeup")(...args);
+  if (args[0] === "fail-makeup@example.invalid") throw new Error("Synthetic delivery failure");
+};
 export const sendCancellationEmail = record("absence-cancel");
 export const sendRequestCancellationEmail = record("booking-cancel");

@@ -554,6 +554,17 @@ export const bookRequestSchema = z.preprocess(
   }),
 );
 
+export const batchBookingSchema = z.object({
+  attemptId: z.string().uuid(),
+  items: z.array(z.object({
+    absenceId: z.string().min(1).max(100),
+    resumeToken: z.string().min(1).max(100),
+    toSlotId: z.string().min(1).max(255),
+  }).strict()).min(2).max(5),
+}).strict().refine(({ items }) => new Set(items.map(item => item.absenceId)).size === items.length);
+
+export type BatchBooking = z.infer<typeof batchBookingSchema>;
+
 export const updateSlotCapacityRequestSchema = z.object({
   slotId: z.string(),
   capacityCurrent: z.number().optional(),
