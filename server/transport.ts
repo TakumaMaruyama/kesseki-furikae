@@ -1,6 +1,7 @@
 import type { Express, Request, RequestHandler } from "express";
 import { createHash, randomBytes } from "node:crypto";
 import rateLimit from "express-rate-limit";
+import { rateLimitLogger } from "./requestLog";
 import { and, asc, eq, gte, inArray, lt } from "drizzle-orm";
 import { z, ZodError } from "zod";
 import { db } from "./db";
@@ -149,7 +150,7 @@ const wrap = (handler: (req: Request, res: any) => Promise<unknown>): RequestHan
   catch (error) {
     if (error instanceof ZodError) res.status(400).json({ error: error.issues[0]?.message || "入力をご確認ください。" });
     else if (error instanceof TransportError) res.status(error.status).json({ error: error.message });
-    else { console.error("Transport operation failed", error instanceof Error ? error.name : "UnknownError"); res.status(500).json({ error: "送迎連絡を保存できませんでした。再読み込みしてご確認ください。" }); }
+    else { console.error("Transport operation failed"); res.status(500).json({ error: "送迎連絡を保存できませんでした。再読み込みしてご確認ください。" }); }
   }
 };
 
@@ -193,9 +194,9 @@ export function registerTransportRoutes(app: Express, requireAdmin: RequestHandl
     }
     next();
   });
-  const accessLimiter = rateLimit({ windowMs: 15 * 60_000, max: 15, skipSuccessfulRequests: true,
+  const accessLimiter = rateLimit({ logger: rateLimitLogger, windowMs: 15 * 60_000, max: 15, skipSuccessfulRequests: true,
     standardHeaders: true, legacyHeaders: false, message: { error: "しばらく待ってからコードを確認してください。" } });
-  const submissionLimiter = rateLimit({ windowMs: 15 * 60_000, max: 30,
+  const submissionLimiter = rateLimit({ logger: rateLimitLogger, windowMs: 15 * 60_000, max: 30,
     standardHeaders: true, legacyHeaders: false, message: { error: "送信回数が多いため、少し待ってからお試しください。" } });
   app.get("/api/transport/lessons", wrap(async (req, res) => {
     const day = transportDateSchema.parse(req.query.date);

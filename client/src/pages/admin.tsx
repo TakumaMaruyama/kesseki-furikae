@@ -133,8 +133,8 @@ export default function AdminPage() {
       await apiRequest("POST", "/api/staff/logout", {});
       setIsAuthenticated(false);
       queryClient.clear();
-    } catch (error) {
-      console.error("Logout error:", error);
+    } catch {
+      console.error("Logout error");
     }
   };
 

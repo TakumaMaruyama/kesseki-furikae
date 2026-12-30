@@ -1,6 +1,7 @@
 import type { Express, Request, Response, NextFunction } from "express";
 import { createServer, type Server } from "http";
 import rateLimit from "express-rate-limit";
+import { rateLimitLogger } from "./requestLog";
 import { storage } from "./storage";
 import { db } from "./db";
 import { classSlots, absences, requests, trialParticipants, closureEvents, closureEventSlots, globalSettings, batchBookingSchema } from "@shared/schema";
@@ -367,39 +368,6 @@ async function rekeyDriftedSlotId(tx: Transaction, args: {
   await tx.delete(classSlots).where(eq(classSlots.id, currentSlot.id));
 }
 
-function summarizeAbsenceBatchBody(body: unknown) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return {
-      bodyType: Array.isArray(body) ? "array" : typeof body,
-    };
-  }
-
-  const top = body as Record<string, unknown>;
-  const items = Array.isArray(top.items) ? top.items : null;
-  const firstItem =
-    items && items[0] && typeof items[0] === "object" && !Array.isArray(items[0])
-      ? (items[0] as Record<string, unknown>)
-      : null;
-
-  return {
-    topLevelKeys: Object.keys(top),
-    hasItemsArray: Array.isArray(top.items),
-    itemsLength: items?.length ?? null,
-    firstItemKeys: firstItem ? Object.keys(firstItem) : null,
-    reportTypeType: typeof top.reportType,
-    contactEmailType: typeof top.contactEmail,
-    reasonType: typeof top.reason,
-  };
-}
-
-function summarizeZodIssues(error: ZodError) {
-  return error.issues.map((issue) => ({
-    path: issue.path.join("."),
-    code: issue.code,
-    message: issue.message,
-  }));
-}
-
 function looksLikeLegacyAbsencePayload(body: unknown): boolean {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return false;
@@ -676,11 +644,7 @@ function toAbsenceBatchRowError(index: number, error: any): BatchRowError {
     return new BatchRowError(index, error.message);
   }
 
-  console.error("[absence:create] Unexpected failure", {
-    name: error?.name,
-    code: error?.code ?? error?.cause?.code,
-    constraint: error?.constraint_name ?? error?.constraint ?? error?.cause?.constraint,
-  });
+  console.error("[absence:create] Unexpected failure");
   return new BatchRowError(
     index,
     "登録に失敗しました。時間をおいてもう一度お試しください。",
@@ -1470,6 +1434,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         conString: process.env.DATABASE_URL,
         tableName: "admin_sessions",
         createTableIfMissing: true,
+        errorLog: () => console.error("[session-store] failed"),
       }),
       secret: sessionSecret || "hamasui-session-secret-2025",
       resave: false,
@@ -1501,6 +1466,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Successful logins do not consume this limit; failed attempts do.
   const adminLoginLimiter = rateLimit({
+    logger: rateLimitLogger,
     windowMs: 15 * 60 * 1000,
     max: 10,
     standardHeaders: true,
@@ -1550,8 +1516,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       await new Promise<void>((resolve) => setTimeout(resolve, 1500));
       return res.status(401).json({ error: "ログインIDまたはパスワードが正しくありません" });
-    } catch (error: any) {
-      console.error("スタッフログインエラー:", error);
+    } catch {
+      console.error("スタッフログインエラー");
       res.status(500).json({ error: "認証処理に失敗しました" });
     }
   });
@@ -1891,7 +1857,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       res.json(lessonsWithStatus);
     } catch (error: any) {
-      console.error("日別レッスン取得エラー:", error);
+      console.error("日別レッスン取得エラー");
       res.status(500).json({ message: error.message });
     }
   });
@@ -2167,7 +2133,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (error.message === "DAILY_STATUS_DATE_INVALID") {
         return res.status(400).json({ error: "dateはYYYY-MM-DD形式の有効な日付で指定してください" });
       }
-      console.error("Daily status error:", error);
+      console.error("Daily status error");
       res.status(500).json({ error: error.message });
     }
   });
@@ -2204,7 +2170,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (error.message === "DAILY_STATUS_DATE_INVALID") {
         return res.status(400).json({ error: "dateはYYYY-MM-DD形式の有効な日付で指定してください" });
       }
-      console.error("Coach daily status error:", error);
+      console.error("Coach daily status error");
       res.status(500).json({ error: "日別状況の取得に失敗しました" });
     }
   });
@@ -2463,8 +2429,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
           created.originalSlot.startTime,
           created.confirmCode,
         );
-      } catch (error: any) {
-        console.error("欠席確認メール送信エラー:", error.message);
+      } catch {
+        console.error("欠席確認メール送信エラー");
       }
     }
   }
@@ -2693,9 +2659,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const { data, payloadMode } = parseNormalAbsenceBatchPayload(req.body);
       if (payloadMode === "legacy-single") {
-        console.warn("Using legacy single payload compatibility path for /api/absences/batch", {
-          summary: summarizeAbsenceBatchBody(req.body),
-        });
+        console.warn("[absence:batch] legacy payload");
       }
 
       const { createdAbsences } = await createNormalAbsences(data);
@@ -2706,11 +2670,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
     } catch (error: any) {
       if (error instanceof ZodError) {
-        console.warn("Invalid /api/absences/batch payload", {
-          preferredParser: looksLikeLegacyAbsencePayload(req.body) ? "legacy-single" : "batch",
-          summary: summarizeAbsenceBatchBody(req.body),
-          issues: summarizeZodIssues(error),
-        });
+        console.warn("[absence:batch] invalid payload");
       }
       if (error instanceof BatchRowError) {
         return sendAbsenceBatchRowError(res, error);
@@ -2808,8 +2768,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
             absence.childName,
             format(absence.absentDate, "yyyy年M月d日")
           );
-        } catch (error) {
-          console.error("キャンセルメール送信エラー:", error);
+        } catch {
+          console.error("キャンセルメール送信エラー");
         }
       }
 
@@ -3308,8 +3268,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
             result.slot.startTime,
             request.status,
           );
-        } catch (error) {
-          console.error("キャンセルメール送信エラー:", error);
+        } catch {
+          console.error("キャンセルメール送信エラー");
         }
       }
 
@@ -3900,6 +3860,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 }
 
 const lookupRateLimiter = rateLimit({
+  logger: rateLimitLogger,
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
@@ -3908,6 +3869,7 @@ const lookupRateLimiter = rateLimit({
 });
 
 const bookingTokenRateLimiter = rateLimit({
+  logger: rateLimitLogger,
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
@@ -3916,6 +3878,7 @@ const bookingTokenRateLimiter = rateLimit({
 });
 
 const closureCodeRateLimiter = rateLimit({
+  logger: rateLimitLogger,
   windowMs: 15 * 60 * 1000,
   max: 20,
   standardHeaders: true,
@@ -3924,6 +3887,7 @@ const closureCodeRateLimiter = rateLimit({
 });
 
 const cancelByCodeRateLimiter = rateLimit({
+  logger: rateLimitLogger,
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,

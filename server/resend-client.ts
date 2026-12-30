@@ -10,11 +10,6 @@ export async function getUncachableResendClient() {
   // 独自ドメイン認証済みのメールアドレスを使用
   const fromEmail = process.env.RESEND_FROM_EMAIL || 'noreply@hamada-swimming.com';
 
-  console.log('Resend設定:', {
-    apiKeySet: !!apiKey,
-    fromEmail: fromEmail
-  });
-
   return {
     client: new Resend(apiKey),
     fromEmail: fromEmail

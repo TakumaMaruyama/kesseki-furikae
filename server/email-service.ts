@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { getUncachableResendClient } from "./resend-client";
 
 // 本番環境のURLを優先的に使用
@@ -20,7 +21,6 @@ function getBaseUrl(): string {
 }
 
 const BASE_URL = getBaseUrl();
-console.log(`📧 メール送信用BASE_URL: ${BASE_URL}`);
 
 // 日本時間フォーマット関数
 function formatJST(date: Date, formatString: string): string {
@@ -41,28 +41,30 @@ function formatJST(date: Date, formatString: string): string {
 
 // メール送信リトライ機能
 async function sendEmailWithRetry(
-  sendFn: () => Promise<any>,
+  sendFn: () => Promise<{ error: unknown }>,
   emailType: string,
-  recipient: string,
   maxRetries: number = 3
 ): Promise<void> {
+  const deliveryId = randomUUID();
+  const start = performance.now();
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
-      await sendFn();
-      console.log(`✅ ${emailType}メール送信成功 (試行${attempt}回目):`, recipient);
+      const result = await sendFn();
+      const durationMs = Math.round(performance.now() - start);
+      // Resend can return an error without throwing. Preserve the existing retry policy.
+      const outcome = result.error ? "provider_error" : "success";
+      console.log("[email]", { deliveryId, emailType, attempt, outcome, durationMs });
       return;
-    } catch (error: any) {
-      console.error(`❌ ${emailType}メール送信エラー (試行${attempt}回目):`, error);
-      console.error("エラー詳細:", error.message, error.response?.data);
-
+    } catch (error) {
+      const outcome = attempt === maxRetries ? "failed" : "retry";
+      const durationMs = Math.round(performance.now() - start);
+      console.error("[email]", { deliveryId, emailType, attempt, outcome, durationMs });
       if (attempt === maxRetries) {
-        console.error(`🚨 ${emailType}メール送信失敗 (最大試行回数に達しました):`, recipient);
         throw error;
       }
 
       // 指数バックオフで待機
       const waitTime = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
-      console.log(`⏳ ${waitTime}ms後に再試行...`);
       await new Promise(resolve => setTimeout(resolve, waitTime));
     }
   }
@@ -258,14 +260,6 @@ export async function sendAbsenceConfirmationEmail(
 </html>
   `;
 
-  console.log("📧 メール送信開始:", {
-    from: fromEmail,
-    to: toEmail,
-    subject,
-    hasResumeUrl: !!resumeUrl,
-    hasCancelUrl: !!cancelUrl,
-  });
-
   await sendEmailWithRetry(
     async () => {
       const result = await client.emails.send({
@@ -274,10 +268,9 @@ export async function sendAbsenceConfirmationEmail(
         subject,
         html: htmlContent,
       });
-      console.log("📧 メール送信結果:", result);
+      return result;
     },
-    "欠席連絡受付",
-    toEmail
+    "欠席連絡受付"
   );
 }
 
@@ -402,15 +395,14 @@ export async function sendMakeupConfirmationEmail(
 
   await sendEmailWithRetry(
     async () => {
-      await client.emails.send({
+      return client.emails.send({
         from: fromEmail,
         to: toEmail,
         subject: `[振替確定] ${date} ${startTime} - ${classBand}`,
         html: htmlContent,
       });
     },
-    "振替確定",
-    toEmail
+    "振替確定"
   );
 }
 
@@ -537,15 +529,14 @@ export async function sendConfirmationEmail(
 
   await sendEmailWithRetry(
     async () => {
-      await client.emails.send({
+      return client.emails.send({
         from: fromEmail,
         to: toEmail,
         subject: `[振替確定] ${date} ${startTime} - ${classBand}`,
         html: htmlContent,
       });
     },
-    "振替確定通知",
-    toEmail
+    "振替確定通知"
   );
 }
 
@@ -648,15 +639,14 @@ export async function sendExpiredEmail(
 
   await sendEmailWithRetry(
     async () => {
-      await client.emails.send({
+      return client.emails.send({
         from: fromEmail,
         to: toEmail,
         subject: `[振替] 今回はご案内できませんでした - ${date} ${startTime} ${classBand}`,
         html: htmlContent,
       });
     },
-    "期限切れ通知",
-    toEmail
+    "期限切れ通知"
   );
 }
 
@@ -736,15 +726,14 @@ export async function sendCancellationEmail(
 
   await sendEmailWithRetry(
     async () => {
-      await client.emails.send({
+      return client.emails.send({
         from: fromEmail,
         to: toEmail,
         subject: `[欠席キャンセル] ${absentDate}`,
         html: htmlContent,
       });
     },
-    "欠席キャンセル",
-    toEmail
+    "欠席キャンセル"
   );
 }
 
@@ -844,15 +833,14 @@ export async function sendRequestCancellationEmail(
 
   await sendEmailWithRetry(
     async () => {
-      await client.emails.send({
+      return client.emails.send({
         from: fromEmail,
         to: toEmail,
         subject: `[${statusText}キャンセル] ${date} ${startTime}`,
         html: htmlContent,
       });
     },
-    `${statusText}キャンセル`,
-    toEmail
+    "振替予約キャンセル"
   );
 }
 
@@ -972,12 +960,11 @@ export async function sendPasswordResetEmail(
         subject: "[パスワードリセット] はまスイ 欠席・振替システム",
         html: htmlContent,
       });
-      console.log("📧 パスワードリセットメール送信結果:", JSON.stringify(result, null, 2));
       if (result.error) {
         throw new Error(`Resend API エラー: ${result.error.message}`);
       }
+      return result;
     },
-    "パスワードリセット",
-    toEmail
+    "パスワードリセット"
   );
 }

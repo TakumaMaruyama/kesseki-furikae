@@ -12,6 +12,7 @@ type MockResponse = {
 function createMockResponse(headersSent = false): MockResponse {
   return {
     headersSent,
+    locals: { requestId: "synthetic-trace" },
     statusCode: null,
     payload: null,
     status(code: number) {
@@ -32,7 +33,7 @@ async function main() {
     logs.push(entry);
   });
 
-  const req = { method: "POST", path: "/api/test" } as any;
+  const req = { method: "POST", path: "/api/test/PRIVATE", route: { path: "/api/test/:token" } } as any;
   const res = createMockResponse(false) as any;
   const err = new Error("boom");
 
@@ -43,10 +44,12 @@ async function main() {
   assert.equal(res.statusCode, 500);
   assert.deepEqual(res.payload, { message: "boom" });
   assert.equal(logs.length, 1);
-  assert.equal(logs[0]?.method, "POST");
-  assert.equal(logs[0]?.path, "/api/test");
-  assert.equal(logs[0]?.status, 500);
-  assert.equal(logs[0]?.message, "boom");
+  assert.deepEqual(logs[0], {
+    method: "POST",
+    route: "/api/test/:token",
+    requestId: "synthetic-trace",
+    status: 500,
+  });
   assert.equal(forwarded.length, 0);
 
   const sentRes = createMockResponse(true) as any;
@@ -55,9 +58,9 @@ async function main() {
   });
 
   assert.equal(sentRes.statusCode, null);
-  assert.equal(logs.length, 1);
+  assert.equal(logs.length, 2);
   assert.equal(forwarded.length, 1);
-  assert.equal(forwarded[0], err);
+  assert.equal(forwarded[0], "Response failed after headers were sent");
 
   console.log("verify-error-handler: ok");
 }

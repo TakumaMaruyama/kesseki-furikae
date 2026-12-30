@@ -3,8 +3,7 @@ process.env.TZ = "Asia/Tokyo";
 
 import express from "express";
 import { createJsonErrorHandler } from "./errorHandler";
-import { registerRoutes } from "./routes";
-import { setupVite, serveStatic, log } from "./vite";
+import { logApiRequests } from "./requestLog";
 
 const app = express();
 
@@ -13,6 +12,7 @@ declare module 'http' {
     rawBody: unknown
   }
 }
+app.use(logApiRequests);
 app.use(express.json({
   verify: (req, _res, buf) => {
     req.rawBody = buf;
@@ -35,38 +35,9 @@ app.get("/health", (_req, res) => {
   });
 });
 
-app.use((req, res, next) => {
-  const start = Date.now();
-  const path = req.path;
-  let capturedJsonResponse: Record<string, any> | undefined = undefined;
-
-  const originalResJson = res.json;
-  res.json = function (bodyJson, ...args) {
-    capturedJsonResponse = bodyJson;
-    return originalResJson.apply(res, [bodyJson, ...args]);
-  };
-
-  res.on("finish", () => {
-    const duration = Date.now() - start;
-    if (path.startsWith("/api")) {
-      let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      const isTransport = path.startsWith("/api/transport") || path.startsWith("/api/admin/transport") || path.startsWith("/api/staff/transport");
-      if (process.env.NODE_ENV !== "production" && capturedJsonResponse && !isTransport && !path.startsWith("/api/book-batch") && !path.startsWith("/api/admin/weekly-courses")) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-      }
-
-      if (logLine.length > 80) {
-        logLine = logLine.slice(0, 79) + "…";
-      }
-
-      log(logLine);
-    }
-  });
-
-  next();
-});
-
 (async () => {
+  const { registerRoutes } = await import("./routes");
+  const { setupVite, serveStatic, log } = await import("./vite");
   const server = await registerRoutes(app);
 
   app.use(createJsonErrorHandler());
@@ -85,6 +56,7 @@ app.use((req, res, next) => {
   // this serves both the API and the client.
   // It is the only port that is not firewalled.
   const port = parseInt(process.env.PORT || '5000', 10);
+  server.once("error", failStartup);
   server.listen({
     port,
     host: "0.0.0.0",
@@ -92,8 +64,9 @@ app.use((req, res, next) => {
   }, () => {
     log(`serving on port ${port}`);
   });
-})().catch((error) => {
+})().catch(failStartup);
+
+function failStartup() {
   console.error("[server:start] Failed to start server");
-  console.error(error);
   process.exit(1);
-});
+}
